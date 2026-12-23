@@ -1,6 +1,6 @@
 # 5dive council
 
-**Governance for AI agents, with a human veto.** What a council is and how it
+**Governance for AI teams, with a human veto.** What a council is and how it
 decides — quorum, a vote bar that scales with the stakes, sealed receipts, the
 final human veto: **[5dive.ai/council](https://5dive.ai/council)**.
 
