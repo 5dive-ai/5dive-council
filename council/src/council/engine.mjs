@@ -179,12 +179,22 @@ export const DEFAULT_COUNCIL = {
 // a REGISTRY NAME, not always the same string (persona 'theo' is the 'marketing' agent). A seat
 // MAY carry an explicit `agent` (canonical, wins); else this alias map; else the id IS the name.
 export const SEAT_AGENT_ALIAS = { theo: 'marketing', lilbro: 'creative' }
-export function resolveSeatAgent(seat) {
+// DIVE-11840: the alias map is ONE team's persona list, and it shipped to every customer: a council
+// that seated an employee named Theo died in pre-flight on "theo→marketing". With the box's real
+// roster in hand (`known`, a Set of registry names) an employee who HAS the seat's own name is that
+// seat, always; the alias is only a fallback for a name nobody on the box carries.
+function aliasFor(id, known) {
+  const alias = Object.prototype.hasOwnProperty.call(SEAT_AGENT_ALIAS, id) ? SEAT_AGENT_ALIAS[id] : ''
+  if (!alias) return id
+  if (known && (known.has(id) || !known.has(alias))) return id
+  return alias
+}
+export function resolveSeatAgent(seat, known = null) {
   if (!seat) return ''
-  if (typeof seat === 'string') return SEAT_AGENT_ALIAS[seat] || seat
+  if (typeof seat === 'string') return aliasFor(seat, known)
   if (seatIsHuman(seat)) return ''   // (DIVE-1563) a human seat is a principal, never dispatched as a registry agent
   if (seat.agent && typeof seat.agent === 'string') return seat.agent
-  return SEAT_AGENT_ALIAS[seat.id] || seat.id
+  return aliasFor(seat.id, known)
 }
 
 // (DIVE-1563) HUMAN-AS-SEAT SCHEMA. A council seat MAY be a human principal rather than a registry
@@ -387,6 +397,95 @@ export function canonicalMotion(rec) {
   L.push(`threshold: rule=${norm(th.rule)} value=${th.value != null ? Number(th.value) : ''} flat=${th.threshold != null ? Number(th.threshold) : ''}`)
   L.push(`veto: ${norm(rec.veto && rec.veto.principal)} -> ${norm(rec.veto && rec.veto.resolved)}`)
   return L.join('\n')
+}
+
+// DIVE-11840: a carried motion no longer takes effect the moment the vote ends. It is sealed as
+// `motion-pending` and applied only once its executeAfter has passed with no owner's stop, so the
+// chain needs five more record kinds. They share one shape:
+//   motion-pending        the vote carried; nothing has changed yet
+//   motion-applied        a gate vote was carried out (a roster/constitution one seals a `motion`)
+//   motion-lapsed         it will never be applied (re-seeded council, changed base, …)
+//   motion-reversed       a late stop: the earlier roster / constitution is back (carries seats)
+//   motion-unwind-needed  a late stop we could not undo; `reason` says what is left to do
+// TWO FIELD NAMES ARE DELIBERATELY WITHHELD from the ones that change nothing: `seats` (the roster is
+// the newest record carrying it) and `constitutionDigest` (core trusts the newest record carrying
+// it). A pending record names its proposal `candidateDigest`, so no reader can take it as in force.
+export const SETTLEMENT_OUTCOME = {
+  'motion-pending': 'waiting', 'motion-applied': 'applied', 'motion-lapsed': 'lapsed',
+  'motion-reversed': 'reversed', 'motion-unwind-needed': 'needs undoing',
+}
+export function buildSettlementRecord(o) {
+  const outcome = SETTLEMENT_OUTCOME[o.kind]
+  if (!outcome) throw new Error(`buildSettlementRecord: unknown kind '${o.kind}'`)
+  if (!o.receiptDigest) throw new Error(`${o.kind} needs the digest of the vote it settles (fail-closed)`)
+  const m = o.motion || {}
+  if (o.kind === 'motion-pending') {
+    if (!(Date.parse(o.executeAfter) > 0)) throw new Error('a pending motion needs a readable executeAfter (fail-closed)')
+    if (m.kind === 'amend' && !o.candidateDigest) throw new Error('a pending amendment needs the proposed constitution digest (fail-closed)')
+  }
+  const reversed = o.kind === 'motion-reversed'
+  if (reversed && (!Array.isArray(o.seats) || !o.seats.length)) throw new Error('a reversal needs the restored seats (fail-closed)')
+  const v = o.verdict || {}
+  return {
+    kind: o.kind, version: 1, seq: Number(o.seq) || 0, council: 'council',
+    motion: { class: m.kind === 'gate-clear' ? 'gate-clear' : classifyMotion(m), kind: String(m.kind || ''), subject: m.subject != null ? String(m.subject) : null, lens: m.lens ? String(m.lens) : '' },
+    outcome,
+    voted: v.recommendation || '',
+    tally: v.tally || null,
+    recused: v.recused || [],
+    executeAfter: o.executeAfter || '',
+    candidateDigest: o.candidateDigest || '',
+    baseDigest: o.baseDigest || '',
+    reason: o.reason || '',
+    ...(reversed ? {
+      seats: o.seats.map(s => ({ id: s.id, lens: s.lens, ...(s.chair ? { chair: true } : {}), ...humanSeatFields(s) })),
+      threshold: o.threshold || { rule: 'majority' },
+      veto: o.veto ? { principal: o.veto.principal, resolved: String(o.veto.resolved) } : null,
+      ...(o.constitutionDigest ? { constitutionDigest: String(o.constitutionDigest) } : {}),
+    } : {}),
+    receiptDigest: String(o.receiptDigest),
+    prevDigest: o.prevDigest || '',
+    stampedAt: o.stampedAt || '',
+  }
+}
+export function canonicalSettlement(rec) {
+  const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim()
+  const m = rec.motion || {}, t = rec.tally || {}
+  const L = [
+    `settlement: ${norm(rec.kind)} v${Number(rec.version) || 1} seq=${Number(rec.seq) || 0}`,
+    `motion: ${norm(m.kind)} class=${norm(m.class)} subject=${norm(m.subject)}`,
+    `lens: ${norm(m.lens)}`,
+    `outcome: ${norm(rec.outcome)}`, `voted: ${norm(rec.voted)}`,
+    `tally: a${Number(t.approve) || 0}/r${Number(t.reject) || 0}/e${Number(t.escalate) || 0}`,
+    `recused: ${(rec.recused || []).slice().sort().map(norm).join(',')}`,
+    `executeAfter: ${norm(rec.executeAfter)}`,
+    `candidate: ${norm(rec.candidateDigest)}`, `base: ${norm(rec.baseDigest)}`,
+    `reason: ${norm(rec.reason)}`,
+    `stampedAt: ${norm(rec.stampedAt)}`, `prevDigest: ${norm(rec.prevDigest)}`, `receiptDigest: ${norm(rec.receiptDigest)}`,
+  ]
+  if (rec.constitutionDigest) L.push(`constitution: ${norm(rec.constitutionDigest)}`)
+  for (const s of (rec.seats || []).slice().sort((a, b) => (norm(a.id) < norm(b.id) ? -1 : 1))) L.push(`seat ${norm(s.id)}${s.chair ? ' (chair)' : ''}: ${norm(s.lens)}`)
+  if (rec.veto) L.push(`veto: ${norm(rec.veto.principal)} -> ${norm(rec.veto.resolved)}`)
+  return L.join('\n')
+}
+
+// DIVE-11840: undo ONE membership motion on the CURRENT roster. The inverse operation, not a copy of
+// the old roster, so a later vote that also carried is not undone with it. `before` is the roster the
+// motion changed (it holds the removed seat's lens and chair). Returns { seats } or { reason }.
+export function reverseSeats({ cls, subject, before, current }) {
+  const seated = (current || []).some(s => String(s.id) === subject)
+  if (cls === 'promote') {
+    if (!seated) return { reason: `${subject} no longer holds a seat, so there is nothing left to undo` }
+    const seats = removeSeat(current, subject)
+    if (!seats.length) return { reason: `${subject} holds the only seat left; seat someone else, then demote ${subject}` }
+    return { seats }
+  }
+  if (seated) return { reason: `${subject} already holds a seat again, so there is nothing left to undo` }
+  const old = (before || []).find(s => String(s.id) === subject)
+  if (!old) return { reason: `the seat ${subject} held is not on record; promote ${subject} again to restore it` }
+  const seat = { ...old }
+  if (seat.chair && current.some(s => s.chair)) delete seat.chair
+  return { seats: [...current, seat] }
 }
 
 // CNCL-11: reduce a sealed lineage record to its chain entry — the fields that make the log
@@ -1010,7 +1109,8 @@ export function selectPrecedents(question, pool, k = 3, selfDigest = '') {
 export function precedentCitations(recommendation, precedents) {
   return (precedents || []).map(p => ({
     digest: p.digest, question: p.question, priorRecommendation: p.recommendation,
-    relation: p.recommendation && p.recommendation === recommendation ? 'followed' : 'departed',
+    // DIVE-11840: a vote the owner stopped is a "no" to whoever cites it, whatever the seats said.
+    relation: p.recommendation && (p.recommendation === 'stopped' ? 'reject' : p.recommendation) === recommendation ? 'followed' : 'departed',
   }))
 }
 

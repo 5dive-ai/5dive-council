@@ -182,7 +182,7 @@ fi
 
 # ----------------------------------------------------------- C. SHELL WRITER
 # C1 — the SHIPPED motion path uses the staged-replace pattern (ties C2 to the caller).
-BUNDLE_LINES="$(grep -n 'jq --argjson seats "\$bench_seats"' "$BUNDLE" | head -1 | cut -d: -f1)"
+BUNDLE_LINES="$(grep -n 'jq --argjson seats "\$seats"' "$BUNDLE" | head -1 | cut -d: -f1)"
 if [[ -z "$BUNDLE_LINES" ]]; then
   chk "motion registry rewrite found in the shipped bundle" y n
 else

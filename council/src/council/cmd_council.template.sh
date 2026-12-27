@@ -138,9 +138,15 @@ _council_help() {
 
   5dive council amend --file=<new constitution.yaml> [--dry-run]
       Amend the constitution via a constitutional-class motion (2/3 + full quorum + founder
-      veto). Validates the proposed file, convenes the amendment, and ONLY on a pass seals its
-      digest into the hash-chain then swaps the on-disk constitution.yaml. A non-pass leaves it untouched.
+      veto). Validates the proposed file and convenes the amendment. A pass waits out the owner's
+      stop window like any motion (see settle). A non-pass leaves the file untouched.
       The sealed digest — not the file — is the authority; hand-edits are caught by verify.
+
+  5dive council settle
+      A passed promote/demote/expel/amend/gate-clear is sealed as WAITING and changes nothing until
+      the owner's stop window is over. This applies the ones whose time has come and that nobody
+      stopped. The server runs it by itself every minute while something waits. A stop that comes
+      after that puts the earlier roster or constitution back.
 
   5dive council verify [<receipt-digest>]
       Verify the WHOLE governance lineage: the prevDigest hash-chain, a per-record ROOT re-seal
@@ -691,6 +697,21 @@ _council_veto() {
   # (up to veto_posthoc) -> posthoc; at/beyond the posthoc deadline -> refused (window expired, pass
   # is final). Boundary is inclusive: a zero/already-past window IS expired the instant it is reached
   # (now_e >= st_e + posthoc), so a 0s window never admits a same-second exercise — no clock race.
+  # DIVE-11840: hold the chain from here on, so settle cannot apply the motion between our reading
+  # where it stands and our sealing the stop.
+  _council_lock || fail "$E_CONFLICT" "another council command is holding the record — tap again"
+  # A second tap (or one whose first run was cut short) seals nothing twice; it finishes the undo.
+  if _council_is_stopped "$rcpt_digest"; then
+    local again; again="$(_council_reverse "$dir" "$rcpt_digest")" || again=""
+    _council_unlock
+    if (( JSON_MODE )); then jq -nc --arg r "$rcpt_digest" --arg u "$again" '{ok:true,data:{alreadyStopped:true,origDigest:$r,undo:$u}}'
+    else echo "veto:         already recorded for this vote.${again:+ $again}"; fi
+    return 0
+  fi
+  # For a motion, whether it ran is a fact in the chain, so the tier comes from there, not the clock.
+  local ran=""
+  if jq -se --arg r "$rcpt_digest" 'any(.[]; (.kind=="motion" or .kind=="motion-applied") and .record.receiptDigest==$r)' "$COUNCIL_LINEAGE" >/dev/null 2>&1; then ran=1; tier=posthoc
+  elif [[ "$(_council_waiting | jq --arg r "$rcpt_digest" 'any(.[]; .record.receiptDigest==$r)')" == true ]]; then tier=hold; fi
   local now_e ea_e st_e posthoc="${COUNCIL_VETO_POSTHOC_SECS:-172800}" _veto_cfg=""
   _veto_cfg="$(_council_constitution_json 2>/dev/null || true)"
   if [[ "$(printf '%s' "$_veto_cfg" | jq -r '.source // "defaults"' 2>/dev/null)" == "file" ]]; then
@@ -699,7 +720,7 @@ _council_veto() {
     posthoc=172800
   fi
   [[ "$posthoc" =~ ^[0-9]+$ ]] || posthoc=172800
-  now_e="$(date -u +%s)"
+  now_e="$(_council_now)"
   ea_e="$(date -u -d "$execute_after" +%s 2>/dev/null || echo 0)"
   st_e="$(date -u -d "$stamped_at" +%s 2>/dev/null || echo 0)"
   if [[ -z "$tier" ]]; then
@@ -727,9 +748,8 @@ _council_veto() {
   [[ -n "$vdigest" ]] || fail "$E_GENERIC" "could not seal the veto record on the gate-proof rail (need root + an enforce key) — veto NOT recorded"
 
   if [[ -w "$COUNCIL_RECEIPTS" ]]; then
-    printf '%s' "$vraw" | jq --arg d "$vdigest" --arg p "$rcpt_digest" --arg s "$stamped" \
-      '{kind:"veto", stampedAt:$s, sealedDigest:$d, prevDigest:$p, tier: .vetoRecord.tier, unwindRequired: .vetoRecord.unwindRequired, record: .vetoRecord, flippedVerdict: .flippedVerdict, canonical: .canonical}' \
-      > "${COUNCIL_RECEIPTS}/veto-${stamped//:/-}.json" 2>/dev/null || true
+    _council_receipt_store veto- "$stamped" "$vdigest" "$(printf '%s' "$vraw" | jq --arg d "$vdigest" --arg p "$rcpt_digest" --arg s "$stamped" \
+      '{kind:"veto", stampedAt:$s, sealedDigest:$d, prevDigest:$p, tier: .vetoRecord.tier, unwindRequired: .vetoRecord.unwindRequired, record: .vetoRecord, flippedVerdict: .flippedVerdict, canonical: .canonical}' 2>/dev/null)" || true
   fi
   # Append to the tamper-evident lineage. CNCL-9 (main gate amendment 1): the jsonl WRAPPER must
   # hash-chain to the LINEAGE head (prevDigest = the last lineage entry's digest, seq = last+1) so
@@ -748,12 +768,29 @@ _council_veto() {
       >> "$COUNCIL_LINEAGE" 2>/dev/null || true
   fi
 
+  # DIVE-11840: undo what already ran. If that is cut short, the settle line armed first finishes it.
+  local undo=""
+  if [[ -n "$ran" ]]; then
+    _council_settle_arm
+    undo="$(_council_reverse "$dir" "$rcpt_digest")" || undo="It is not undone yet; the server keeps trying."
+  fi
+  # The receipt FILE said "pass" for good. Its sealed bytes stay as they were; the wrapper a reader
+  # opens now says it was stopped.
+  local rtmp; rtmp="$(mktemp "${COUNCIL_RECEIPTS}/.stop.XXXXXX" 2>/dev/null)" || rtmp=""
+  if [[ -n "$rtmp" ]]; then
+    chmod --reference="$found" "$rtmp" 2>/dev/null || true; chown --reference="$found" "$rtmp" 2>/dev/null || true
+    if jq --arg s "$stamped" --arg d "$vdigest" --arg t "$tier" '.disposition="blocked" | .stopped={at:$s, tier:$t, vetoDigest:$d}' "$found" > "$rtmp" 2>/dev/null; then mv "$rtmp" "$found"; else rm -f "${rtmp:?}"; fi
+  fi
+  _council_unlock
+  _council_tell_async "$rcpt_digest" stopped "$undo"
+
   if (( JSON_MODE )); then
-    printf '%s' "$vraw" | jq --arg d "$vdigest" --arg p "$rcpt_digest" '{ok:true, data: (. + {sealedDigest:$d, prevDigest:$p})}'
+    printf '%s' "$vraw" | jq --arg d "$vdigest" --arg p "$rcpt_digest" --arg u "$undo" '{ok:true, data: (. + {sealedDigest:$d, prevDigest:$p} + (if $u != "" then {undo:$u} else {} end))}'
   else
     echo "veto:         EXERCISED (${tier}) by $(_council_principal_label "${offer_principal}")"
     echo "disposition:  blocked  (pass overruled; original verdict left sealed + immutable)"
-    [[ "$tier" == "posthoc" ]] && echo "unwind:       REQUIRED — reversible work must be manually unwound (v0.11)"
+    if [[ -n "$undo" ]]; then echo "undone:       $undo"
+    elif [[ "$tier" == "posthoc" ]]; then echo "unwind:       REQUIRED — reversible work must be manually unwound (v0.11)"; fi
     echo "chained:      veto ${vdigest:0:16}… -> verdict ${rcpt_digest:0:16}…"
   fi
 }
@@ -1118,8 +1155,12 @@ _council_gate_clear() {
     esac; shift
   done
   [[ -n "$id" ]] || fail "$E_USAGE" "gate-clear needs a task id: 5dive council gate-clear <task|DIVE-N>"
+  # DIVE-11840: finish anything overdue first; it may be this very gate.
+  if [[ -w "$COUNCIL_DIR" ]]; then _council_settle "$dir" --quiet; fi
   local gate; gate="$(_council_gate_json "$dir" "$id")" || fail "$E_NOT_FOUND" "no such task: $id"
+  id="$(jq -r '.ident' <<<"$gate")"   # one name per gate, so a vote on "12" and on "DIVE-12" is the same vote
   [[ "$(printf '%s' "$gate" | jq -r '.live')" == "1" ]] || fail "$E_VALIDATION" "$id has no open human gate to clear (already answered, or not a gate)"
+  _council_gate_free "$id"
 
   # Phase 1 — escalate-only guardrail (never convene a hard-gate class).
   local plan1 clearable; plan1="$(node "$dir/cli.mjs" gate-map --gate="$gate")" || fail "$E_GENERIC" "gate-map failed"
@@ -1141,7 +1182,23 @@ _council_gate_clear() {
   # Phase 3 — map the sealed verdict to the action command and run it.
   local plan2 action cmd; plan2="$(node "$dir/cli.mjs" gate-map --gate="$gate" --verdict="$verdict")" || fail "$E_GENERIC" "gate-map (verdict) failed"
   action="$(printf '%s' "$plan2" | jq -r '.action')"; cmd="$(printf '%s' "$plan2" | jq -r '.command')"
+  # DIVE-11840: a vote the owner can still stop does not answer the gate yet. Escalations go at once.
+  if (( ! dry )) && [[ "$(printf '%s' "$verdict" | jq -r 'if .recommendation=="approve" and .vetoOffer.resolved then 1 else 0 end')" == 1 && -w "$COUNCIL_DIR" ]]; then
+    local gea; gea="$(_council_hold_until "$dir" "$verdict" "$digest")" || fail "$E_GENERIC" "the vote passed, but the record of the owner's stop window cannot be read — $id was not answered"
+    if (( $(_council_epoch "$gea") > $(_council_now) )); then
+      _council_carry "$dir" "council gate-clear $id" "$(jq -nc --arg s "$id" --arg r "$digest" --argjson v "$verdict" '{motion:{kind:"gate-clear", subject:$s}, verdict:$v, receiptDigest:$r}')"
+      return 0
+    fi
+  fi
+  # An ad-hoc vote (--seats) makes no stop offer, so it must not answer a gate whose stop is still open.
+  [[ "$action" != clear ]] || _council_gate_free "$id"
   _council_emit_gate_result "$dry" "$action" "$id" "receipt ${digest:0:16}…" "$cmd"
+}
+# Refuse while a passed vote on this gate waits: until its window ends the owner's stop must be able to hold.
+_council_gate_free() { # <task ident>
+  [[ -r "$COUNCIL_LINEAGE" ]] || return 0
+  local waits; waits="$(_council_waits_until gate-clear "$1")"
+  [[ -z "$waits" ]] || fail "$E_CONFLICT" "a passed vote to clear $1 is already waiting until $waits (the owner can stop it until then) — see: 5dive council log"
 }
 
 # Execute (or, on --dry-run, just print) a gate-map command. The command is a self-contained
@@ -1252,6 +1309,8 @@ _council_seal_stdin() {
   if [[ "$(id -u)" -eq 0 ]]; then cmd_gate_proof_sign_stdin 2>/dev/null; else sudo -n 5dive gate-proof sign 2>/dev/null; fi
 }
 
+__SETTLE__
+
 # council roster — the current seats + live threshold (from the persisted council bench), the
 # founder-veto principal (from genesis), and the sealed lineage head (seq + digest).
 _council_roster() {
@@ -1308,7 +1367,8 @@ ROSTERHELP
   hlen="$(wc -l < "$COUNCIL_LINEAGE" 2>/dev/null | tr -d ' ')"; [[ "$hlen" =~ ^[0-9]+$ ]] || hlen=0
   if (( JSON_MODE )); then
     printf '%s' "$raw" | jq --arg vp "$vprincipal" --arg vr "$vresolved" --argjson hs "${head_seq:-0}" --arg hd "$head_digest" --argjson hl "$hlen" \
-      '{ok:true, data: (. + {veto:{principal:$vp, resolved:$vr}, lineage:{seq:$hs, headDigest:$hd, records:$hl}})}'
+      --argjson pend "$(_council_waiting | jq -c '[.[] | {motion:.record.motion.kind, subject:.record.motion.subject, executeAfter:.record.executeAfter}]')" \
+      '{ok:true, data: (. + {pending:$pend, veto:{principal:$vp, resolved:$vr}, lineage:{seq:$hs, headDigest:$hd, records:$hl}})}'
   else
     echo "council:   council ($(printf '%s' "$raw" | jq -r '.seatCount') seats)"
     printf '%s' "$raw" | jq -r '.seats[] | "  seat \(.id)\(if .chair then " (chair)" else "" end)"'
@@ -1321,6 +1381,7 @@ ROSTERHELP
       echo "  ! WARNING: the live constitution.yaml no longer matches the sealed digest — these rows are the LIVE file, which a convene will REFUSE to enforce (5dive council verify)." >&2
     fi
     echo "veto:      $(_council_principal_label "$vprincipal")"
+    _council_waiting | jq -r '.[] | "waiting:   \(.record.motion.kind) \(.record.motion.subject // "") — passed, applied after \(.record.executeAfter) unless the owner stops it"'
     echo "lineage:   seq $head_seq, ${hlen} record(s), head ${head_digest:0:16}…"
   fi
 }
@@ -1333,15 +1394,34 @@ _council_log() {
     if (( JSON_MODE )); then printf '%s\n' '{"ok":true,"data":{"entries":[]}}'; else echo "log: (empty — council not yet initialized)"; fi
     return 0
   fi
+  # DIVE-11840: say what each stop stopped, and where each waiting motion ended up. Read from the
+  # receipts and the chain at print time; the sealed records themselves are never touched.
+  [[ "$limit" =~ ^[0-9]+$ ]] || limit=0
+  local votes states stops shown
+  votes="$(jq -sc '[.[] | select(.sealedDigest and .kind != "veto") | {key:.sealedDigest, value:{subject:(.subject // null), question:((.question // "") | gsub("\\s+";" "))}}] | from_entries' "$COUNCIL_RECEIPTS"/*.json 2>/dev/null)" || votes=""
+  [[ -n "$votes" ]] || votes='{}'
+  states="$(_council_pending_states | jq -c '[.[] | {key:(.seq|tostring), value:.state}] | from_entries')"
+  [[ -n "$states" ]] || states='{}'
+  stops="$(_council_stopped_digests | jq -Rsc 'split("\n") | map(select(length>0))')"
+  shown="$(jq -sc --slurpfile v <(printf '%s' "$votes") --argjson st "$states" --argjson stops "$stops" --argjson lim "$limit" '
+    (if $lim>0 then .[-$lim:] else . end) | map(
+      if .kind=="veto" then . + {stopped: ($v[0][(.origDigest // .record.origDigest // "")] // null)}
+      elif .kind=="motion-pending" then . + {state: $st[(.seq|tostring)]}
+      elif .kind=="motion" and ((.record.receiptDigest // "") as $r | $r != "" and ($stops | index($r)) != null) then . + {state:"stopped"}
+      else . end)' "$COUNCIL_LINEAGE")"
   if (( JSON_MODE )); then
-    jq -s --argjson lim "${limit:-0}" '{ok:true,data:{entries: (if $lim>0 then .[-$lim:] else . end)}}' "$COUNCIL_LINEAGE"
+    printf '%s' "$shown" | jq '{ok:true,data:{entries:.}}'
   else
-    local src="$COUNCIL_LINEAGE"
-    [[ "$limit" =~ ^[0-9]+$ && "$limit" -gt 0 ]] && src="$(tail -n "$limit" "$COUNCIL_LINEAGE")"
-    printf '%s\n' "$([[ "$limit" -gt 0 ]] 2>/dev/null && printf '%s' "$src" || cat "$COUNCIL_LINEAGE")" | jq -r '
+    printf '%s' "$shown" | jq -r '.[] |
+      (.record.motion // {}) as $m | "\($m.kind // $m.class) \($m.subject // "")" as $what |
       if .kind=="genesis" then "seq \(.seq)\tgenesis\t\(.stampedAt)\tseats=\(.record.seats|map(.id)|join(","))"
-      elif .kind=="motion" then "seq \(.seq)\tmotion:\(.record.motion.class)\t\(.stampedAt)\tsubject=\(.record.motion.subject // "-")\toutcome=\(.record.outcome)\ttally=a\(.record.tally.approve)/r\(.record.tally.reject)/e\(.record.tally.escalate)"
-      elif .kind=="veto" then "seq \(.seq)\tveto\t\(.stampedAt)\ttier=\(.tier // "-")\tblocked"
+      elif .kind=="motion" then "seq \(.seq)\tmotion:\($m.class)\t\(.stampedAt)\tsubject=\($m.subject // "-")\toutcome=\(.record.outcome)\ttally=a\(.record.tally.approve)/r\(.record.tally.reject)/e\(.record.tally.escalate)\(if .state=="stopped" then "\tSTOPPED LATER by the owner" else "" end)"
+      elif .kind=="veto" then "seq \(.seq)\tveto\t\(.stampedAt)\ttier=\(.record.tier // "-")\tSTOPPED by the owner: \((.stopped // {}) | if .question then ((if .subject then "\(.subject) — " else "" end) + .question[0:120]) else "a vote with no receipt on this server" end)"
+      elif .kind=="motion-pending" then "seq \(.seq)\tpassed\t\(.stampedAt)\t\($what)\t\(if .state=="waiting" then "WAITING until \(.record.executeAfter)" elif .state=="stopped" then "STOPPED by the owner, never applied" else .state end)"
+      elif .kind=="motion-reversed" then "seq \(.seq)\tundone\t\(.stampedAt)\t\($what)\tstopped by the owner after it was applied"
+      elif .kind=="motion-unwind-needed" then "seq \(.seq)\tleft to undo\t\(.stampedAt)\t\($what)\t\(.record.reason)"
+      elif .kind=="motion-lapsed" then "seq \(.seq)\tnot applied\t\(.stampedAt)\t\($what)\t\(.record.reason)"
+      elif .kind=="motion-applied" then "seq \(.seq)\tapplied\t\(.stampedAt)\t\($what)"
       else "seq \(.seq)\t\(.kind)\t\(.stampedAt)" end'
   fi
 }
@@ -1462,8 +1542,7 @@ _council_verify() {
 # council promote|demote|expel — the convened MOTION. Sudo-gated (mutates the root-owned roster +
 # lineage). Reads the current roster off the sealed lineage head, PLANs (classify+recuse) via cli,
 # CONVENEs the primary council (subject recused, class auto-derived, founder-veto offered), and on a
-# PASS APPLYs: mutate roster, build a hash-chained motion record, ROOT-seal it, append the lineage,
-# and persist the new roster — seal FIRST so a failed seal never splits roster from lineage.
+# PASS hands the motion to _council_carry, which seals it as pending until the stop window is over.
 _council_motion() {
   local dir="$1" kind="$2"; shift 2
   mkdir -p "$COUNCIL_DIR" 2>/dev/null || true
@@ -1482,13 +1561,12 @@ _council_motion() {
   done
   [[ -n "$subject" ]] || fail "$E_USAGE" "council $kind needs --subject=<seat id>"
 
-  # Current roster + hash-chain head come from the SEALED lineage tail (the source of truth).
-  local head head_seats prev_digest last_seq seq
-  head="$(tail -n1 "$COUNCIL_LINEAGE" 2>/dev/null)"
-  head_seats="$(printf '%s' "$head" | jq -c '.record.seats // []' 2>/dev/null)"
-  [[ -n "$head_seats" && "$head_seats" != "null" && "$head_seats" != "[]" ]] || fail "$E_GENERIC" "cannot read the current roster from the lineage head (fail-closed)"
-  prev_digest="$(printf '%s' "$head" | jq -r '.digest // ""')"
-  last_seq="$(printf '%s' "$head" | jq -r '.seq // -1')"; [[ "$last_seq" =~ ^[0-9]+$ ]] && seq=$((last_seq+1)) || seq=0
+  # DIVE-11840: finish anything overdue first, so this vote is about the roster as it really stands.
+  _council_settle "$dir" --quiet
+  local head_seats; head_seats="$(_council_current_seats)"
+  [[ -n "$head_seats" && "$head_seats" != "[]" ]] || fail "$E_GENERIC" "cannot read the current roster from the sealed lineage (fail-closed)"
+  local waits; waits="$(_council_waits_until "$kind" "$subject")"
+  [[ -z "$waits" ]] || fail "$E_CONFLICT" "a passed vote about '$subject' is already waiting until $waits (the owner can stop it until then) — see: 5dive council log"
 
   # PLAN — classify + recuse + build the deliberation question (fail-closed on a bad subject).
   local plan cls question recuse
@@ -1520,68 +1598,15 @@ _council_motion() {
     return 0
   fi
 
-  # APPLY — build the hash-chained motion record + its canonical (roster mutated in-code), root-seal,
-  # append the lineage, THEN persist the new roster. Seal-first so a bad seal never mutates the roster.
-  local stamped threshold_json veto_json apply canonical bench_seats
-  stamped="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  threshold_json="$(jq -c '.threshold // {rule:"majority"}' "$COUNCIL_GENESIS" 2>/dev/null)"
-  veto_json="$(jq -c '.veto // null' "$COUNCIL_GENESIS" 2>/dev/null)"
-  apply="$(node "$dir/cli.mjs" motion-apply --kind="$kind" --subject="$subject" ${lens:+--lens="$lens"} \
-    --seats-json="$head_seats" --verdict="$verdict" --threshold-json="$threshold_json" --veto-json="$veto_json" \
-    --registry="$COUNCIL_REGISTRY" --prev-digest="$prev_digest" --seq="$seq" --stamped-at="$stamped" \
-    --receipt-digest="$receipt_digest")" || return $?
-  canonical="$(printf '%s' "$apply" | jq -r '.canonical')"
-  [[ -n "$canonical" ]] || fail "$E_GENERIC" "motion produced no canonical record"
-  local digest; digest="$(printf '%s' "$canonical" | _council_seal_stdin)" || digest=""
-  [[ -n "$digest" ]] || fail "$E_GENERIC" "could not seal the motion record on the gate-proof rail (need root + an enforce key) — roster NOT changed"
-
-  # Append the hash-chained lineage record.
-  printf '%s' "$apply" | jq -c --arg d "$digest" --arg p "$prev_digest" --arg s "$stamped" \
-    '{seq: .record.seq, kind: "motion", stampedAt: $s, digest: $d, prevDigest: $p, canonical: .canonical, record: .record}' \
-    >> "$COUNCIL_LINEAGE"
-  # Persist the new roster into the motion-governed council bench (only now the seal succeeded).
-  bench_seats="$(printf '%s' "$apply" | jq -c '.benchSeats')"
-  # DIVE-3729: `mv` replaces the destination INODE, so the rewritten registry inherits the TEMP
-  # file's mode/owner — a bare `mktemp` is 0600 root:root, and this line therefore locked every
-  # non-root seat out of benches.json the moment the first motion carried. It was invisible because
-  # the reader failed OPEN (empty registry) into a lookup that fails CLOSED, so a carried motion was
-  # voided with no error on any path. Two corrections, both required:
-  #   1. stage the temp NEXT TO the registry — in $TMPDIR the `mv` is a cross-filesystem copy, not
-  #      the atomic rename this pattern is chosen for;
-  #   2. carry the destination's owner+mode onto the replacement (same shape as cmd_proof.sh's
-  #      writer, and the chown CNCL-29/DIVE-2102 had to add back to the capability store).
-  # A persist that cannot happen is now SAID OUT LOUD: the motion is already sealed into the chain
-  # at this point, so silence here is exactly the failure this row was filed about.
-  local tmpreg=""
-  tmpreg="$(mktemp "${COUNCIL_REGISTRY}.XXXXXX" 2>/dev/null)" || tmpreg=""
-  if [[ -z "$tmpreg" ]]; then
-    warn "motion sealed into the chain but the bench registry rewrite could not be staged beside ${COUNCIL_REGISTRY} — the new roster is NOT persisted; re-run under sudo or fix ${COUNCIL_DIR} permissions"
-  else
-    chown --reference="$COUNCIL_REGISTRY" "$tmpreg" 2>/dev/null || chown root:claude "$tmpreg" 2>/dev/null || true
-    chmod --reference="$COUNCIL_REGISTRY" "$tmpreg" 2>/dev/null || chmod 0644 "$tmpreg" 2>/dev/null || true
-    if jq --argjson seats "$bench_seats" '(.council.seats)=$seats | (.council.genesis)=true' "$COUNCIL_REGISTRY" > "$tmpreg" 2>/dev/null \
-       && mv "$tmpreg" "$COUNCIL_REGISTRY"; then
-      :
-    else
-      rm -f "$tmpreg" 2>/dev/null || true
-      warn "motion sealed into the chain but ${COUNCIL_REGISTRY} could not be rewritten — the new roster is NOT persisted; council roster will keep showing the old bench until it is"
-    fi
-  fi
-
-  if (( JSON_MODE )); then
-    printf '%s' "$apply" | jq --arg d "$digest" --arg r "$receipt_digest" '{ok:true,data:{motion:.class,carried:true,subject:(.record.motion.subject),seats:.seats,sealedDigest:$d,receiptDigest:$r,seq:.record.seq}}'
-  else
-    echo "council $kind: CARRIED — '$subject' ${kind}d"
-    echo "roster:   $(printf '%s' "$apply" | jq -r '.seats | join(", ")')"
-    echo "motion:   sealed (${digest:0:16}…) + hash-chained into lineage (seq $seq)"
-    echo "receipt:  convene ${receipt_digest:0:16}…"
-  fi
+  # DIVE-11840: a carried motion waits out the owner's stop window; see _council_carry.
+  _council_carry "$dir" "council $kind '$subject'" "$(jq -nc --arg k "$kind" --arg s "$subject" --arg l "$lens" --arg r "$receipt_digest" --argjson v "$verdict" \
+    '{motion:{kind:$k, subject:$s, lens:$l}, verdict:$v, receiptDigest:$r}')"
 }
 
 # CNCL-15 — council amend: rewrite the constitution via a constitutional-class motion (2/3 + full
 # quorum + founder veto). Sudo-gated (writes the root-owned constitution.yaml + lineage). Validates the
-# proposed file, convenes the amendment, and ONLY on a pass seals the new digest into the chain
-# (seal FIRST) then swaps the on-disk constitution.yaml. A non-pass leaves the constitution untouched.
+# proposed file, convenes the amendment, and on a pass seals it as pending; `council settle` swaps
+# the file once the owner's stop window is over (DIVE-11840). A non-pass leaves everything untouched.
 _council_amend() {
   local dir="$1"; shift
   mkdir -p "$COUNCIL_DIR" 2>/dev/null || true
@@ -1629,13 +1654,12 @@ _council_amend() {
   # the amend under `set -e`, and never let it read as an error.
   diff -u "$live_path" "$cand_abs" > "$diff_tmp" 2>/dev/null || true
 
-  # Current roster + hash-chain head from the SEALED lineage tail.
-  local head head_seats prev_digest last_seq seq
-  head="$(tail -n1 "$COUNCIL_LINEAGE" 2>/dev/null)"
-  head_seats="$(printf '%s' "$head" | jq -c '.record.seats // []' 2>/dev/null)"
-  [[ -n "$head_seats" && "$head_seats" != "null" && "$head_seats" != "[]" ]] || fail "$E_GENERIC" "cannot read the current roster from the lineage head (fail-closed)"
-  prev_digest="$(printf '%s' "$head" | jq -r '.digest // ""')"
-  last_seq="$(printf '%s' "$head" | jq -r '.seq // -1')"; [[ "$last_seq" =~ ^[0-9]+$ ]] && seq=$((last_seq+1)) || seq=0
+  _council_settle "$dir" --quiet
+  local head_seats; head_seats="$(_council_current_seats)"
+  [[ -n "$head_seats" && "$head_seats" != "[]" ]] || fail "$E_GENERIC" "cannot read the current roster from the sealed lineage (fail-closed)"
+  # One at a time: seats vote on a diff against the text in force, and a waiting one would change it.
+  local waits; waits="$(_council_waits_until amend)"
+  [[ -z "$waits" ]] || fail "$E_CONFLICT" "a passed amendment is already waiting until $waits (the owner can stop it until then) — propose this one after that"
 
   local plan question _amend_rc
   plan="$(node "$dir/cli.mjs" amend-plan --seats-json="$head_seats" --constitution="@$cand_abs" --constitution-digest="$new_digest" \
@@ -1664,41 +1688,12 @@ _council_amend() {
     return 0
   fi
 
-  # APPLY — seal FIRST (record carries the NEW digest), append the lineage, THEN swap the on-disk
-  # constitution.yaml. Seal-first so a failed seal never changes the enforced constitution.
-  local stamped threshold_json veto_json apply canonical digest
-  stamped="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  threshold_json="$(jq -c '.threshold // {rule:"majority"}' "$COUNCIL_GENESIS" 2>/dev/null)"
-  veto_json="$(jq -c '.veto // null' "$COUNCIL_GENESIS" 2>/dev/null)"
-  apply="$(node "$dir/cli.mjs" amend-apply --seats-json="$head_seats" --verdict="$verdict" \
-    --threshold-json="$threshold_json" --veto-json="$veto_json" --constitution-digest="$new_digest" \
-    --prev-digest="$prev_digest" --seq="$seq" --stamped-at="$stamped" --receipt-digest="$receipt_digest")" || return $?
-  canonical="$(printf '%s' "$apply" | jq -r '.canonical')"
-  [[ -n "$canonical" ]] || fail "$E_GENERIC" "amend produced no canonical record"
-  digest="$(printf '%s' "$canonical" | _council_seal_stdin)" || digest=""
-  [[ -n "$digest" ]] || fail "$E_GENERIC" "could not seal the amendment record on the gate-proof rail (need root + an enforce key) — constitution NOT changed"
-
-  printf '%s' "$apply" | jq -c --arg d "$digest" --arg p "$prev_digest" --arg s "$stamped" \
-    '{seq: .record.seq, kind: "motion", stampedAt: $s, digest: $d, prevDigest: $p, canonical: .canonical, record: .record}' \
-    >> "$COUNCIL_LINEAGE"
-  # Swap the on-disk constitution ONLY now the digest is sealed into the chain. cp+re-digest guard:
-  # a copy that does not reproduce the sealed digest is refused (leaves the old file, verify green).
-  local cpath tmpc; cpath="$(_council_constitution_path)"; tmpc="$(mktemp)"
-  if cp "$file" "$tmpc" && [[ "$(sha256sum < "$tmpc" | awk '{print $1}')" == "$new_digest" ]]; then
-    ( umask 022; cat "$tmpc" > "$cpath" ) && rm -f "$tmpc"
-  else
-    rm -f "$tmpc"
-    warn "amendment sealed into the chain but the on-disk $cpath could not be updated — restore it from $file; verify will flag drift until then"
-  fi
-
-  if (( JSON_MODE )); then
-    printf '%s' "$apply" | jq --arg d "$digest" --arg r "$receipt_digest" --arg nd "$new_digest" '{ok:true,data:{motion:"constitutional",carried:true,constitutionDigest:$nd,sealedDigest:$d,receiptDigest:$r,seq:.record.seq}}'
-  else
-    echo "council amend: CARRIED — constitution ratified"
-    echo "const:    ${new_digest:0:16}… -> $cpath"
-    echo "motion:   sealed (${digest:0:16}…) + hash-chained into lineage (seq $seq)"
-    echo "receipt:  convene ${receipt_digest:0:16}…"
-  fi
+  # DIVE-11840: keep the exact bytes the council voted on; what is applied after the stop window is
+  # this copy, checked against the digest on the ballot, never the path again.
+  _council_store_bytes "$cand_abs" "$COUNCIL_PROPOSED" "$new_digest" \
+    || fail "$E_CONFLICT" "the amendment passed, but $cand_abs changed during the vote — nothing was changed; vote again on the new text"
+  _council_carry "$dir" "council amend" "$(jq -nc --arg c "$new_digest" --arg b "$live_digest" --arg r "$receipt_digest" --argjson v "$verdict" \
+    '{motion:{kind:"amend"}, candidateDigest:$c, baseDigest:$b, verdict:$v, receiptDigest:$r}')"
 }
 
 # ==================== CNCL-23: scheduled convenes as a product ====================
@@ -1883,7 +1878,7 @@ cmd_council() {
   local sub="${1:-}"; [[ $# -gt 0 ]] && shift || true
   case "$sub" in
     ""|-h|--help|help) _council_help; return 0 ;;
-    convene|schedule|bench|init|lineage|veto|gate-clear|rot-triage|roster|log|record|verify|promote|demote|expel|amend|sign-vote|verify-votes|ballot-tap|floor-diff) ;;
+    convene|schedule|bench|init|lineage|veto|gate-clear|rot-triage|roster|log|record|verify|promote|demote|expel|amend|settle|stop-notify|sign-vote|verify-votes|ballot-tap|floor-diff) ;;
     *) fail "$E_USAGE" "unknown council command: $sub (try: 5dive council --help)" ;;
   esac
 
@@ -1972,6 +1967,8 @@ cmd_council() {
     _council_motion "$dir" "$sub" "$@"; return $?
   fi
 
+  if [[ "$sub" == "settle" ]]; then _council_settle "$dir" "$@"; return $?; fi
+  if [[ "$sub" == "stop-notify" ]]; then _council_stop_notify "$dir" "$@"; return $?; fi
   if [[ "$sub" == "amend" ]]; then
     _council_amend "$dir" "$@"; return $?
   fi
@@ -2115,6 +2112,16 @@ cmd_council() {
     _council_veto_offer_omitted "primary-council convene REFUSED at convene time: no --subject, so its founder-veto offer could not name what it vetoes" || true
     fail "$E_USAGE" "$_cv_refusal"
   fi
+  # DIVE-11840: refuse a primary vote whose result could not be sealed and stored. It would still read
+  # as a decision to whoever asked, with no record and no stop offered to the owner. Asked BEFORE any
+  # seat is woken, so the refusal costs nothing.
+  if (( genesis_exists )) && (( _cv_elig == 0 )); then
+    mkdir -p "$COUNCIL_RECEIPTS" 2>/dev/null || true
+    if [[ ! -w "$COUNCIL_RECEIPTS" || -z "$(printf 'council preflight' | _council_seal_stdin)" ]]; then
+      _council_receipt_drop_audit "primary-council convene REFUSED: this caller cannot seal or store the result" || true
+      fail "$E_PERMISSION" "this council vote was not started. Its result could not be sealed here, so the owner would get no way to stop it. Run it as: sudo 5dive council convene … — or, if this employee has standard rights, ask one with admin rights to start the vote."
+    fi
+  fi
   if (( genesis_exists )) && (( _cv_elig == 0 )) && [[ -n "$offer_subject" ]]; then
     local g_principal g_resolved
     g_principal="$(jq -r '.veto.principal // empty' "$COUNCIL_GENESIS" 2>/dev/null)"
@@ -2154,10 +2161,13 @@ cmd_council() {
     # DIVE-2257 FINDING 4: an ad-hoc/test convene must not become PRECEDENT. Today's canonical cited
     # two 07-26 ad-hoc runs as followed precedent, so demo receipts were seeding the case-law chain
     # that later real convenes cite. Only receipts sealed by a NAMED (non-ad-hoc) bench qualify.
-    if jq -s '[.[] | select((.verdict.recommendation // "") != "" and (.council // "") != "ad-hoc" and (.council // "") != "")
+    # DIVE-11840: a vote the owner stopped is still history, but it is cited as stopped, not as a pass.
+    if jq -s '[.[] | select(.kind=="veto") | .prevDigest] as $stops
+              | [.[] | select((.verdict.recommendation // "") != "" and (.council // "") != "ad-hoc" and (.council // "") != "")
+                | (.sealedDigest as $d | $stops | index($d) != null) as $stopped
                 | {digest:(.sealedDigest // ""), question:(.question // ""),
-                   recommendation:(.verdict.recommendation // ""),
-                   brief:(.verdict.brief // .verdict.dissent // ""), stampedAt:(.stampedAt // "")}]' \
+                   recommendation:(if $stopped then "stopped" else (.verdict.recommendation // "") end),
+                   brief:((if $stopped then "The owner stopped this after it passed. " else "" end) + (.verdict.brief // .verdict.dissent // "")), stampedAt:(.stampedAt // "")}]' \
          "${COUNCIL_RECEIPTS}"/*.json > "$_pp_tmp" 2>/dev/null; then
       precedent_args=(--precedent-pool="$_pp_tmp")
     else
@@ -2243,17 +2253,24 @@ cmd_council() {
         # still surfaces executeAfter + vetoNonceDigest for display/dashboard audit, but exercise no
         # longer TRUSTS them — it reads the binding back out of the verified canonical (fail-closed).
         # The raw nonce never touches the receipt; it is delivered solely to the founder via the ping.
-        printf '%s' "$raw" | jq --arg d "$digest" --arg s "$stamped" --arg ea "$execute_after" --arg nd "$veto_nonce_digest" --arg canon "$canonical" \
+        local _cv_receipt
+        _cv_receipt="$(printf '%s' "$raw" | jq --arg d "$digest" --arg s "$stamped" --arg ea "$execute_after" --arg nd "$veto_nonce_digest" --arg canon "$canonical" --arg by "$(_council_caller_agent || true)" \
           '{stampedAt:$s, sealedDigest:$d, council, question, disposition, verdict, canonical: $canon}
            + (if ($ea|length)>0 then {executeAfter:$ea} else {} end)
            + (if ($nd|length)>0 then {vetoNonceDigest:$nd} else {} end)
-           + (if ((.subject // "")|length)>0 then {subject:.subject} else {} end)' \
-          > "${COUNCIL_RECEIPTS}/${stamped//:/-}.json" 2>/dev/null || true
+           + (if ((.subject // "")|length)>0 then {subject:.subject} else {} end)
+           + {seats:(.seats // [])} + (if ($by|length)>0 then {convenedBy:$by} else {} end)' 2>/dev/null)" || _cv_receipt=""
+        if ! _council_receipt_store "" "$stamped" "$digest" "$_cv_receipt"; then
+          _cv_receipt_dropped="the convene sealed digest ${digest:0:16}… but its receipt could not be written to ${COUNCIL_RECEIPTS} — the owner was NOT offered a stop, so do not act on this result. Check for free disk space, then vote again."
+          _council_receipt_drop_audit "$_cv_receipt_dropped" || true
+          (( JSON_MODE )) || warn "$_cv_receipt_dropped"
+        fi
         # Fire the founder ping at seal (non-blocking, best-effort). Writes the durable digest-only
         # pings audit (0600) always; the live _tg_send notify (which carries the raw nonce) is
         # skipped under MOCK. The tappable button + its callback -> `council veto exercise` routing
         # is the telegram-plugin leg that pairs with a live genesis (post-seed).
-        if [[ -n "$offer_resolved" ]]; then
+        # DIVE-11840: only for a receipt that is on disk; a tap on any other finds nothing to stop.
+        if [[ -n "$offer_resolved" && -z "$_cv_receipt_dropped" ]]; then
           # DIVE-1644: source the decision text + tally + dissent from the sealed verdict so the
           # founder ping is self-contained (no blind veto). Tally renders "carried A/T approve"
           # where T = approve+reject+escalate (seats voting), plus the reject/escalate split.
@@ -2272,6 +2289,10 @@ cmd_council() {
       fi
     fi
   fi
+
+  # DIVE-11840: the employee who asked reads "pass" and carries on. Tell them until when to wait.
+  local wait_until=""
+  if [[ -n "$digest" && -n "${execute_after:-}" ]] && (( $(_council_epoch "$execute_after") > $(_council_now) )); then wait_until="$execute_after"; fi
 
   # DIVE-1494 (1): read-only convene NOTICE. Broadcast the verdict summary + tally to a configured
   # council-notify chat over the SAME guarded-optional `_tg_send` seam the veto leg uses (the plugin
@@ -2304,8 +2325,8 @@ cmd_council() {
   if (( JSON_MODE )); then
     # DIVE-3729: a dropped receipt cannot ride stderr here (callers capture 2>&1 into this envelope
     # — see the NB on the veto-omission above), so it rides the envelope itself.
-    printf '%s' "$raw" | jq --arg d "$digest" --arg rd "$_cv_receipt_dropped" \
-      '{ok:true, data: (. + {sealedDigest: $d} + (if ($rd|length)>0 then {receiptDropped: $rd} else {} end))}'
+    printf '%s' "$raw" | jq --arg d "$digest" --arg rd "$_cv_receipt_dropped" --arg wu "$wait_until" \
+      '{ok:true, data: (. + {sealedDigest: $d} + (if ($wu|length)>0 then {waitUntil:$wu} else {} end) + (if ($rd|length)>0 then {receiptDropped: $rd} else {} end))}'
   else
     local council q disp rec tally conf dissent brief
     council="$(printf '%s' "$raw" | jq -r '.council')"
@@ -2321,6 +2342,7 @@ cmd_council() {
     # bench could not be read — that misreading IS the original bug, one layer up.
     [[ -n "$_cv_registry_degraded" ]] && echo "              (BUILT-IN FALLBACK — the persisted bench registry was unreadable; see the warning above)"
     echo "question:     $q"
+    [[ -n "$wait_until" ]] && echo "WAIT:         do not act on this before ${wait_until}. The owner can stop it until then, and you will be told if they do."
     echo "disposition:  $disp  (recommendation=$rec, tally=$tally, confidence=$conf)"
     [[ -n "$dissent" && "$dissent" != "none" ]] && echo "dissent:      $dissent"
     [[ -n "$brief" ]] && echo "brief:        $brief"

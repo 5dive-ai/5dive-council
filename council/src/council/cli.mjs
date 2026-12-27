@@ -154,7 +154,7 @@ function dispatchSeatVote(opts) {
     const prompt = E.seatPrompt(seat, ctx)
     // CNCL-16: dispatch to the seat's REGISTRY agent (persona 'theo' -> 'marketing', etc.), not
     // its display id. Pre-flight (below) has already fail-closed on any unresolvable seat.
-    const target = E.resolveSeatAgent(seat)
+    const target = E.resolveSeatAgent(seat, KNOWN_AGENTS)
     let reply = ''
     try {
       const stdout = execFileSync(bin, ['agent', 'ask', target, prompt,
@@ -400,7 +400,7 @@ export function dispatchBallotVote(opts = {}) {
     // ---- agent seat (CNCL-18, unchanged) ----
     // CNCL-16: mint into the seat's REGISTRY agent (persona 'theo' -> 'marketing', etc.). Pre-flight
     // (preflightSeats) has already fail-closed on any unresolvable seat before we get here.
-    const target = E.resolveSeatAgent(seat)
+    const target = E.resolveSeatAgent(seat, KNOWN_AGENTS)
     const title = `Council ballot: ${question80} (vote by ${deadlineIso})`
     const body = `${prompt}\n\n[council ballot] Cast your vote by CLOSING this task with your COUNCIL-VOTE line as the result: 5dive task done <id> --result="...COUNCIL-VOTE: <approve|reject|escalate> :: <why>". Deadline: ${deadlineIso}. A missed deadline counts as an abstain.`
     // (c) mint the deadline-stamped ballot task. --no-verify keeps it a plain task that closes
@@ -568,16 +568,18 @@ function knownRegistryAgents() {
 // Resolve every seat to a registry agent and FAIL CLOSED (loud pre-flight error, exit 6) if any
 // seat maps to no known agent — instead of the old behaviour where an unreachable persona seat
 // (e.g. 'theo' vs registry 'marketing') was silently recorded as an ABSTAIN on every convene.
+// DIVE-11840: remembered so dispatch resolves a seat exactly as pre-flight just did.
+let KNOWN_AGENTS = null
 function preflightSeats(seats) {
-  const known = knownRegistryAgents()
+  const known = KNOWN_AGENTS = knownRegistryAgents()
   if (known === null) {
     die(`council pre-flight FAILED: could not read the agent registry (5dive agent list --json) — refusing to convene`, 6)
   }
   const unresolved = seats
-    .map(s => ({ id: (s && s.id) || String(s), agent: E.resolveSeatAgent(s) }))
+    .map(s => ({ id: (s && s.id) || String(s), agent: E.resolveSeatAgent(s, known) }))
     .filter(x => !known.has(x.agent))
   if (unresolved.length) {
-    die(`council pre-flight FAILED: ${unresolved.length} seat(s) resolve to no known registry agent — ${unresolved.map(u => `${u.id}→${u.agent}`).join(', ')}. Fix the bench seat's \`agent\` field / alias or re-seed. Known agents: ${[...known].sort().join(', ')}.`, 6)
+    die(`council pre-flight FAILED: ${unresolved.length} seat(s) resolve to no known registry agent — ${unresolved.map(u => u.id === u.agent ? u.id : `${u.id}→${u.agent}`).join(', ')}. Fix the bench seat's \`agent\` field / alias or re-seed. Known agents: ${[...known].sort().join(', ')}.`, 6)
   }
 }
 
@@ -672,7 +674,7 @@ export function preflightLiveness(seats, opts = {}) {
   const unreachable = []
   for (const s of seats) {
     if (E.seatIsHuman(s)) continue
-    const agent = E.resolveSeatAgent(s)
+    const agent = E.resolveSeatAgent(s, opts._health ? null : new Set(health.keys()))
     const h = health.get(agent)
     const why = !h ? 'health-unknown' : h.asleep ? 'asleep' : h.deaf ? 'deaf' : ''
     if (why) unreachable.push({ id: (s && s.id) || String(s), agent, why })
@@ -1728,6 +1730,30 @@ function cmdMotionApply() {
   out({ record: rec, canonical: E.canonicalMotion(rec), seats: newSeats.map(s => s.id), benchSeats, bench: 'council', class: cls })
 }
 
+// DIVE-11840: `settlement` — build one of the settlement records + the canonical bytes bash
+// root-seals. `--check` instead re-derives the canonical from a stored record, so bash can prove the
+// fields it is about to act on are the ones that were sealed (the jsonl wrapper itself is not).
+function cmdSettlement() {
+  const spec = readJsonFlag('spec')
+  if (flag('check')) { process.stdout.write(E.canonicalSettlement(spec)); return }
+  let rec
+  try { rec = E.buildSettlementRecord(spec) } catch (e) { die(String(e && e.message || e), 5) }
+  out({ record: rec, canonical: E.canonicalSettlement(rec) })
+}
+// `reverse-seats` — the roster after a late stop undoes one membership motion.
+function cmdReverseSeats() {
+  const res = E.reverseSeats({ cls: String(flag('class') || ''), subject: String(flag('subject') || ''),
+    before: readJsonFlag('before-json', { optional: true }) || [], current: readJsonFlag('seats-json') })
+  out(res.seats ? { ...res, benchSeats: res.seats.map(s => ({ id: s.id, lens: s.lens || `${s.id} — council seat.` })) } : res)
+}
+// `seat-agents` — seat ids -> the registry agents to message. Human seats are skipped: the only
+// person here is the owner, who made the stop.
+function cmdSeatAgents() {
+  const known = knownRegistryAgents()
+  const agents = (readJsonFlag('seats-json') || []).map(s => E.resolveSeatAgent(s, known)).filter(a => a && (!known || known.has(a)))
+  out([...new Set(agents)])
+}
+
 // council verify — the structural chain check (bash re-seals each record's canonical separately;
 // both must be green). Detects an edited/dropped/reordered receipt across the WHOLE append-only log.
 function cmdVerifyChain() {
@@ -1762,6 +1788,9 @@ const main = async () => {
   if (sub === 'record') return cmdRecord()
   if (sub === 'motion-plan') return cmdMotionPlan()
   if (sub === 'motion-apply') return cmdMotionApply()
+  if (sub === 'settlement') return cmdSettlement()
+  if (sub === 'reverse-seats') return cmdReverseSeats()
+  if (sub === 'seat-agents') return cmdSeatAgents()
   if (sub === 'verify-chain') return cmdVerifyChain()
   if (sub === 'bench') return cmdBench()
   if (sub === 'init') return cmdInit()

@@ -43,6 +43,8 @@ TMP="$(mktemp -d)"
 # call would fail the motion convene. Same pattern as council_gate_e2e.sh.
 export STATE_DIR="$TMP" COUNCIL_MOCK=1 COUNCIL_5DIVE_BIN="$FIVE"
 LIN="$TMP/council/lineage.jsonl"
+# DIVE-11840: a carried motion waits out the owner's stop window; this moves past it (MOCK-only clock).
+settle(){ COUNCIL_NOW_EPOCH="$(date -d '+1 hour' +%s)" "$FIVE" council settle >/dev/null 2>&1; }
 pass=0; fail=0
 ok(){ echo "  ok:   $1"; pass=$((pass+1)); }
 no(){ echo "  FAIL: $1"; fail=$((fail+1)); }
@@ -69,10 +71,12 @@ grep -qE 'seat main \(chair\)' <<<"$RT" && ok "roster text renders the chair bad
 P="$("$FIVE" council promote --subject=codex --lens="codex — engineering rigor." --mode=quick --json 2>/dev/null)"
 [[ "$(printf '%s' "$P" | jq -r '.data.carried')" == "true" ]] && ok "promote carried (mock all-approve)" || no "promote did not carry ($P)"
 [[ "$(printf '%s' "$P" | jq -r '.data.motion')" == "promote" ]] && ok "motion class auto-classified: promote" || no "promote class wrong"
+[[ "$("$FIVE" council roster --json 2>/dev/null | jq -r '.data.seatCount')" == "3" ]] && ok "the promoted seat waits for the stop window" || no "promote took effect inside the stop window"
+settle
 R2="$("$FIVE" council roster --json 2>/dev/null)"
 [[ "$(printf '%s' "$R2" | jq -r '.data.seatCount')" == "4" ]] && ok "roster grew to 4 seats after promote" || no "roster did not grow"
 printf '%s' "$R2" | jq -e '.data.seats[] | select(.id=="codex")' >/dev/null 2>&1 && ok "codex now holds a seat" || no "codex not seated"
-[[ "$(printf '%s' "$R2" | jq -r '.data.lineage.records')" == "2" ]] && ok "promote record joined the lineage (2 records)" || no "promote not chained into lineage"
+[[ "$(printf '%s' "$R2" | jq -r '.data.lineage.records')" == "3" ]] && ok "promote joined the lineage (genesis, waiting, applied)" || no "promote not chained into lineage"
 # the motion record links back to the convene receipt that decided it
 [[ -n "$(tail -n1 "$LIN" | jq -r '.record.receiptDigest // empty')" ]] && ok "motion record carries the convene receiptDigest (receipts join the chain)" || no "motion record has no receiptDigest"
 "$FIVE" council verify >/dev/null 2>&1 && ok "verify GREEN after promote (chain intact)" || no "verify RED after a legit promote"
@@ -80,6 +84,7 @@ printf '%s' "$R2" | jq -e '.data.seats[] | select(.id=="codex")' >/dev/null 2>&1
 # --- DEMOTE: subject recuses; roster shrinks -----------------------------------------------------
 D="$("$FIVE" council demote --subject=theo --mode=quick --json 2>/dev/null)"
 [[ "$(printf '%s' "$D" | jq -r '.data.carried')" == "true" ]] && ok "demote carried" || no "demote did not carry ($D)"
+settle
 [[ "$(tail -n1 "$LIN" | jq -r '.record.recused | join(",")')" == "theo" ]] && ok "recusal recorded: subject 'theo' recused from its own demotion" || no "recusal not recorded"
 R3="$("$FIVE" council roster --json 2>/dev/null)"
 [[ "$(printf '%s' "$R3" | jq -r '.data.seatCount')" == "3" ]] && ok "roster shrank to 3 after demote" || no "roster did not shrink"
@@ -87,7 +92,7 @@ printf '%s' "$R3" | jq -e '.data.seats[] | select(.id=="theo")' >/dev/null 2>&1 
 
 # --- log: past verdicts (genesis + 2 motions) ---------------------------------------------------
 L="$("$FIVE" council log --json 2>/dev/null)"
-[[ "$(printf '%s' "$L" | jq -r '.data.entries | length')" == "3" ]] && ok "log lists all 3 sealed records" || no "log count wrong"
+[[ "$(printf '%s' "$L" | jq -r '.data.entries | length')" == "5" ]] && ok "log lists all 5 sealed records" || no "log count wrong"
 [[ "$(printf '%s' "$L" | jq -r '[.data.entries[] | select(.kind=="motion")] | length')" == "2" ]] && ok "log shows 2 motion verdicts" || no "log motion count wrong"
 
 # --- verify: still GREEN across the full 3-record chain -----------------------------------------
