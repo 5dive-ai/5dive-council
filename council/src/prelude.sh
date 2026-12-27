@@ -28,7 +28,7 @@
 #   _GATE_T2_FLOOR_RX (floor-diff)        ->  5dive constitution floor-rx (core >= the unwire release)
 #
 # ONE DATA SEAM IS LEFT, AND IT IS NAMED HERE. The founder-veto offer is a
-# Telegram message with an inline VETO button, sent by the calling agent's bot.
+# Telegram message with an inline Stop button, sent by the calling agent's bot.
 # Core has no CLI verb that sends a message with a keyboard, so the offer reads
 # the bot token from core's connector file (${CONNECTORS_DIR}/telegram-<agent>.env,
 # 0640 root:claude) exactly as core did. If that layout changes the offer lapses —

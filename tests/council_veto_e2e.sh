@@ -94,7 +94,7 @@ OFFER_DIG="$(awk -F'\t' 'NR==1{print $2}' "$OFFERSINK" 2>/dev/null)"
 OFFER_MOTION="$(awk -F'\t' 'NR==1{print $5}' "$OFFERSINK" 2>/dev/null)"
 OFFER_TALLY="$(awk -F'\t' 'NR==1{print $6}' "$OFFERSINK" 2>/dev/null)"
 [[ "$OFFER_MOTION" == "e2e: ship the thing?" ]] && ok "DIVE-1644: structured offer carries the decision/motion text" || no "offer missing motion text (got '$OFFER_MOTION')"
-[[ "$OFFER_TALLY" == carried*approve* ]] && ok "DIVE-1644: structured offer carries the vote tally ($OFFER_TALLY)" || no "offer missing/garbled tally (got '$OFFER_TALLY')"
+[[ "$OFFER_TALLY" =~ ^[0-9]+\ for,\ (none|[0-9]+)\ against ]] && ok "DIVE-1644: structured offer carries the vote tally ($OFFER_TALLY)" || no "offer missing/garbled tally (got '$OFFER_TALLY')"
 # Source guarantee: the fallback chat-text leg must NEVER interpolate the raw nonce (rail B moved it
 # into the structured seam). Pin it against the built bundle so a regression re-adding it gates in CI.
 # Guard the CHAT-TEXT leg specifically: `_tg_send` (the prose message rail) must never interpolate
@@ -170,7 +170,7 @@ fi
 # Extract the function from the BUILT bundle and drive it with stubs for its two deps
 # (the owner-token seam + _mirror_send), so we assert the rendered payload offline (no live rail).
 OFFER_FN="$TMP/offer_fn.sh"
-sed -n '/^_tg_veto_offer() {/,/^}/p' "$ROOT/council/bin/council" > "$OFFER_FN"
+for fn in _tg_veto_offer _council_veto_offer_header _council_offer_wait; do sed -n "/^$fn() {/,/^}/p" "$ROOT/council/bin/council"; done > "$OFFER_FN"
 if [[ -s "$OFFER_FN" ]]; then
   CAP="$TMP/offer_capture.txt"
   (

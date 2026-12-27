@@ -358,26 +358,70 @@ _council_veto_audit() {
 # recipient. The tappable button + its callback -> `council veto exercise` is the telegram-plugin
 # leg that pairs with a live genesis; this CLI leg guarantees the recipient is notified with the
 # receipt handle + the one-time nonce the tap must present.
-# DIVE-1644: render the informed-veto header — WHAT carried (the motion/decision text) + the vote
-# tally + any dissent — so the founder can make a veto call from the notification ALONE, never on a
-# sealed digest blind. Returns empty when no motion is sourced (a base offer degrades gracefully to
-# the plain receipt line, no regression). Shared by BOTH the button rail (`_tg_veto_offer`) and the
-# `_tg_send` fallback so the two legs stay consistent.
-_council_veto_offer_header() {
-  local motion="${1:-}" tally="${2:-}" dissent="${3:-}" subject="${4:-}" h=""
-  # DIVE-2257 FINDING 3: carry the SUBJECT (the ident the pass decides) so the founder sees WHAT is
-  # being vetoed. A receipt's fields are stampedAt/sealedDigest/council/question/disposition/verdict/
-  # canonical — there is no subject on the wire unless the convene stamped one, so an offer whose
-  # whole payload is the question string ("ship it?") is unusable even with a real window.
-  [[ -z "$subject" ]] || h+=$'\nSubject: '"$subject"
-  [[ -n "$motion" ]]  && h+=$'\nDecision: '"$motion"
-  [[ -n "$tally" ]]   && h+=$'\nVote: '"$tally"
-  [[ -n "$dissent" && "$dissent" != "none" ]] && h+=$'\nDissent: '"$dissent"
-  printf '%s' "$h"
+# DIVE-11877: the owner reads this message cold, with minutes to act, so every line is plain words: no
+# "veto", "pass", "sealed", receipt code or UTC clock. Those stay in the button's data and the records.
+#
+# What was voted on, as one line for the owner. A seat, rules or gate vote carries a question WE wrote
+# for the seats (thresholds, sha256, how to vote); say what it decides instead. Anything else is the
+# asker's own question, unchanged.
+_council_offer_what() { # <question> <motion kind> <motion subject>
+  jq -rn --arg q "${1:-}" --arg k "${2:-}" --arg s "${3:-}" '
+    ($s | (.[0:1] | ascii_upcase) + .[1:]) as $who
+    | if $k == "promote" then "Give \($who) a seat on the council?"
+      elif $k == "demote" or $k == "expel" then "Take \($who) off the council?"
+      elif $k == "amend" then "Change the rules your council works by?"
+      else ($q | gsub("\\s+"; " ")) as $l
+        | (($l | capture("^A tier-[0-9]+ gate is on the board and needs clearing\\. Ask: \"(?<ask>.*)\"\\. (The recommended answer is \"(?<rec>.*?)\"( \\(options: .*\\))?\\. )?Should the council ")) // null) as $gate
+        | (($l | capture("^A tier-[0-9]+ gate has sat UNANSWERED for 48h\\+\\..*? Ask: \"(?<ask>.*)\"\\. Deliberate ONLY ")) // null) as $old
+        | if $gate then $gate.ask + (if $gate.rec then " Their answer: \($gate.rec)" else "" end)
+          elif $old then "Make this question to you clearer? \($old.ask)"
+          else $q end
+      end' 2>/dev/null
+}
+
+# The count, and who was against: "4 for, 1 against (Anton)". Reads the convene result on stdin.
+_council_offer_count() {
+  jq -r '
+    def who: ltrimstr("human:") | if test("^(tg:)?[0-9]+$") then "a person" else (.[0:1] | ascii_upcase) + .[1:] end;
+    def names($v): [ .votes[]? | select(.vote == $v) | .seat | tostring | who ] | if length > 0 then " (\(join(", ")))" else "" end;
+    (.verdict.tally // {}) as $t
+    | "\($t.approve // 0) for, "
+      + (if ($t.reject // 0) > 0 then "\($t.reject) against\(names("reject"))" else "none against" end)
+      + (if ($t.escalate // 0) > 0 then ", \($t.escalate) wanted you to decide\(names("escalate"))" else "" end)' 2>/dev/null
+}
+
+# The real time left, rounded down (15s of slack for the send itself), so it never promises too much.
+_council_offer_wait() { # <executeAfter>
+  local m
+  m=$(( ( $(date -u -d "$1" +%s 2>/dev/null || echo 0) - $(date -u +%s) + 15 ) / 60 ))
+  if (( m < 1 )); then printf 'in less than a minute'
+  elif (( m == 1 )); then printf 'in 1 minute'
+  elif (( m < 120 )); then printf 'in %s minutes' "$m"
+  else printf 'in %s hours' "$(( m / 60 ))"; fi
+}
+
+# DIVE-1644 / DIVE-2257: the message must say WHAT was decided, by itself. The subject gets its own line
+# only when it adds something ("ship it?" alone tells the owner nothing): a task is named by its title,
+# and our own markers (motion:amend, schedule:weekly) are left out. Shared by both delivery legs.
+_council_veto_offer_header() { # <question> <count> <subject>
+  local motion="${1:-}" tally="${2:-}" subject="${3:-}" title=""
+  case "$subject" in motion:*|schedule:*) subject="" ;; esac
+  if [[ "$subject" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+    title="$(_council_task_json "$subject" 2>/dev/null | jq -r '.title // empty' 2>/dev/null)" || title=""
+    [[ -z "$title" ]] || subject="$title"
+  fi
+  jq -rn --arg q "$motion" --arg t "$tally" --arg s "$subject" '
+    def line($n): gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "")
+      | if length > $n then (.[0:$n] | sub(" [^ ]*$"; "")) + "…" else . end;
+    ($q | line(300)) as $q | ($s | line(200)) as $s
+    | [ "Your AI employees voted" + (if $q != "" then ": " + $q elif $s != "" then ": " + $s else "." end),
+        (if $q != "" and $s != "" and ($q | ascii_downcase | contains($s | ascii_downcase) | not) then "About: " + $s else empty end),
+        (if $t != "" then $t + "." else empty end) ]
+    | join("\n")' 2>/dev/null
 }
 
 # DIVE-1546: the STRUCTURED founder-veto delivery seam `_council_veto_ping` prefers (rail B). It
-# renders the offer as a telegram message + a 🛑 VETO tap button whose callback_data carries the
+# renders the offer as a telegram message + a 🛑 Stop tap button whose callback_data carries the
 # one-time nonce — the ONLY place the raw nonce travels — and delivers it to the founder's DM chat.
 # The nonce is NEVER put in the message text. The button carries a UNIQUE receipt PREFIX (12 chars),
 # not the full digest, because `veto:<full base64url digest>:<32-char nonce>` would exceed Telegram's
@@ -386,7 +430,7 @@ _council_veto_offer_header() {
 # telegram rail the offer simply lapses (execution proceeds after the hold — fail-safe). Delivery
 # routes through `_mirror_send`, which honors FIVEDIVE_NOTIFY_DRYRUN so a fixture can't DM a human.
 _tg_veto_offer() {
-  local resolved="$1" full_digest="$2" nonce="$3" execute_after="$4" motion="${5:-}" tally="${6:-}" dissent="${7:-}" subject="${8:-}"
+  local resolved="$1" full_digest="$2" nonce="$3" execute_after="$4" motion="${5:-}" tally="${6:-}" subject="${7:-}"
   [[ -n "$resolved" && -n "$full_digest" && -n "$nonce" ]] || return 0
   local token=""
   # PLUGIN DIVERGENCE (DIVE-4891): core's _task_owner_channel, re-derived from the
@@ -400,12 +444,10 @@ _tg_veto_offer() {
   local prefix="${full_digest:0:12}"
   local reply_markup
   reply_markup="$(jq -cn --arg p "$prefix" --arg n "$nonce" \
-    '{inline_keyboard: [[{text: "🛑 VETO this pass", callback_data: ("veto:" + $p + ":" + $n)}]]}' 2>/dev/null)" || return 0
+    '{inline_keyboard: [[{text: "🛑 Stop", callback_data: ("veto:" + $p + ":" + $n)}]]}' 2>/dev/null)" || return 0
   # NB: the raw nonce is ONLY in callback_data above — never in this human-readable text.
-  # DIVE-1644: lead with WHAT carried + the tally + any dissent so the founder can decide from the
-  # notification alone, then the sealed-receipt handle + hold deadline.
-  local header; header="$(_council_veto_offer_header "$motion" "$tally" "$dissent" "$subject")"
-  local text="Council veto offer${header}"$'\n\n'"A pass sealed (${full_digest:0:12}…). Execution holds until ${execute_after}. Tap 🛑 VETO to block it, or ignore to let it proceed."
+  local text; text="$(_council_veto_offer_header "$motion" "$tally" "$subject")"
+  text+=$'\n'"It goes ahead $(_council_offer_wait "$execute_after") unless you tap Stop."
   _mirror_send "$token" "$resolved" "" "$text" "$reply_markup" >/dev/null 2>&1 || true
   return 0
 }
@@ -540,7 +582,7 @@ _council_registry_degraded_audit() {
 }
 
 _council_veto_ping() {
-  local resolved="$1" digest="$2" execute_after="$3" nonce="$4" motion="${5:-}" tally="${6:-}" dissent="${7:-}" subject="${8:-}"
+  local resolved="$1" digest="$2" execute_after="$3" nonce="$4" motion="${5:-}" tally="${6:-}" subject="${7:-}"
   mkdir -p "$COUNCIL_DIR" 2>/dev/null || true
   # ── DIVE-2257 INVARIANT (FINDING 1) ─────────────────────────────────────────────────────────────
   # NO veto-offer may be WRITTEN whose executeAfter is <= its own ts. All six offers ever recorded in
@@ -590,18 +632,18 @@ _council_veto_ping() {
   #     open but carry NO nonce — a tap veto then needs the structured seam; without it the offer
   #     simply lapses and execution proceeds after the hold (fail-safe).
   # A missing rail must never fail the (already-sealed) convene. The live legs are skipped under MOCK.
-  # DIVE-1644: the motion/tally/dissent (sourced from the sealed verdict at the convene site) ride
+  # DIVE-1644: the motion/tally (sourced from the sealed verdict at the convene site) ride
   # through to BOTH delivery legs so the founder sees WHAT carried, not just a digest.
   if command -v _tg_veto_offer >/dev/null 2>&1 && [[ -z "${COUNCIL_MOCK:-}" ]]; then
-    _tg_veto_offer "$resolved" "$digest" "$nonce" "$execute_after" "$motion" "$tally" "$dissent" "$subject" >/dev/null 2>&1 || true
+    _tg_veto_offer "$resolved" "$digest" "$nonce" "$execute_after" "$motion" "$tally" "$subject" >/dev/null 2>&1 || true
   elif [[ -n "${COUNCIL_MOCK:-}" && -n "${COUNCIL_VETO_OFFER_SINK:-}" ]]; then
     # Offline-test capture ONLY (double-gated on MOCK + an explicit sink, mirrors COUNCIL_VETO_NONCE_SINK):
     # record the STRUCTURED offer so the bash e2e can assert the raw nonce travels structured (and that
     # no chat-text leg ever carries it). PRODUCTION is never MOCK and never writes this sink.
     ( umask 077; printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$resolved" "$digest" "$nonce" "$execute_after" "$motion" "$tally" "$subject" >> "$COUNCIL_VETO_OFFER_SINK" ) 2>/dev/null || true
   elif [[ -z "${COUNCIL_MOCK:-}" ]] && command -v _tg_send >/dev/null 2>&1; then
-    local header; header="$(_council_veto_offer_header "$motion" "$tally" "$dissent" "$subject")"
-    _tg_send "$resolved" "Council veto offer${header}"$'\n\n'"A pass sealed (${digest:0:12}…). Execution holds until ${execute_after}. Open /council or the dashboard to VETO within the window, or ignore to let it proceed." >/dev/null 2>&1 || true
+    local text; text="$(_council_veto_offer_header "$motion" "$tally" "$subject")"
+    _tg_send "$resolved" "${text}"$'\n'"It goes ahead $(_council_offer_wait "$execute_after") unless you stop it." >/dev/null 2>&1 || true
   fi
   return 0
 }
@@ -2271,20 +2313,13 @@ cmd_council() {
         # is the telegram-plugin leg that pairs with a live genesis (post-seed).
         # DIVE-11840: only for a receipt that is on disk; a tap on any other finds nothing to stop.
         if [[ -n "$offer_resolved" && -z "$_cv_receipt_dropped" ]]; then
-          # DIVE-1644: source the decision text + tally + dissent from the sealed verdict so the
-          # founder ping is self-contained (no blind veto). Tally renders "carried A/T approve"
-          # where T = approve+reject+escalate (seats voting), plus the reject/escalate split.
-          local ping_motion ping_tally ping_dissent
-          ping_motion="$(printf '%s' "$raw" | jq -r '.question // empty' 2>/dev/null)"
-          ping_tally="$(printf '%s' "$raw" | jq -r '
-            (.verdict.tally // {}) as $t
-            | (($t.approve // 0) + ($t.reject // 0) + ($t.escalate // 0)) as $tot
-            | "carried \($t.approve // 0)/\($tot) approve (\($t.reject // 0) reject, \($t.escalate // 0) escalate)"
-          ' 2>/dev/null)"
-          ping_dissent="$(printf '%s' "$raw" | jq -r '.verdict.dissent // empty' 2>/dev/null)"
+          # DIVE-1644 / DIVE-11877: what was decided + the count + who was against, in the owner's words.
+          local ping_motion ping_tally
+          ping_motion="$(_council_offer_what "$(printf '%s' "$raw" | jq -r '.question // empty' 2>/dev/null)" "$_cv_mkind" "$_cv_msubject")" || ping_motion=""
+          ping_tally="$(printf '%s' "$raw" | _council_offer_count)" || ping_tally=""
           local ping_subject; ping_subject="$(printf '%s' "$raw" | jq -r '.subject // empty' 2>/dev/null || true)"
           [[ -n "$ping_subject" ]] || ping_subject="$offer_subject"
-          _council_veto_ping "$offer_resolved" "$digest" "$execute_after" "$veto_nonce" "$ping_motion" "$ping_tally" "$ping_dissent" "$ping_subject" || true
+          _council_veto_ping "$offer_resolved" "$digest" "$execute_after" "$veto_nonce" "$ping_motion" "$ping_tally" "$ping_subject" || true
         fi
       fi
     fi

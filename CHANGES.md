@@ -1,5 +1,14 @@
 # Changes
 
+## 1.1.1 (DIVE-11877) — the owner's message says it in plain words
+
+- The Telegram message a passed vote sends the owner now reads: what was voted on, the count and who was
+  against, and "It goes ahead in 15 minutes unless you tap Stop." The minutes are the real time left. The
+  button says "🛑 Stop". No receipt code or UTC time; both stay in the button's data and the records.
+- A vote on a seat, on the rules or on a waiting question says what it decides, not the text written for
+  the seats. A vote about a task shows the task's title.
+- Words only: the button's data, the window, the records and the commands are as they were.
+
 ## 1.1.0 (DIVE-11840) — the owner's stop really stops a passed vote
 
 - **A passed motion waits.** promote, demote, expel, amend and gate-clear used to take effect about two

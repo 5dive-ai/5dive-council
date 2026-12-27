@@ -97,7 +97,7 @@ replay_one(){ # $1=harness $2=dir $3=offset-secs $4=subject ; echoes "<offers> <
   mkdir -p "$d"; : > "$d/sink"
   ea="$(date -u -d "+${off} seconds" +%Y-%m-%dT%H:%M:%SZ)"
   COUNCIL_MOCK=1 COUNCIL_VETO_OFFER_SINK="$d/sink" bash "$h" "$d" \
-    "1234567890" "deadbeefcafe0001" "$ea" "nonce-abc" "ship it?" "carried 3/3 approve (0 reject, 0 escalate)" "" "$subj" >/dev/null 2>&1
+    "1234567890" "deadbeefcafe0001" "$ea" "nonce-abc" "ship it?" "3 for, none against" "$subj" >/dev/null 2>&1
   printf '%s %s %s\n' "$(rows "$d/veto-pings.jsonl" veto-offer)" "$(rows "$d/veto-pings.jsonl" veto-offer-refused)" "$(grep -c '' "$d/sink" 2>/dev/null || true)"
 }
 
@@ -127,8 +127,8 @@ fi
 if grep -q "DIVE-2257" "$TMP/pos/veto-pings.jsonl" 2>/dev/null; then ok "the delivered offer carries its subject"; else no "delivered offer has no subject"; fi
 
 echo "--- the offer text names WHAT is being vetoed"
-hdr="$(bash -c 'source "$1"; _council_veto_offer_header "ship it?" "carried 3/3 approve" "" "DIVE-2257"' _ "$TMP/honest.sh" 2>/dev/null)"
-if [[ "$hdr" == *"Subject: DIVE-2257"* && "$hdr" == *"Decision: ship it?"* ]]; then ok "header renders Subject + Decision"
+hdr="$(bash -c 'source "$1"; _council_veto_offer_header "ship it?" "3 for, none against" "DIVE-2257"' _ "$TMP/honest.sh" 2>/dev/null)"
+if [[ "$hdr" == *"About: DIVE-2257"* && "$hdr" == *"voted: ship it?"* ]]; then ok "header names the question and what it is about"
 else no "header missing subject/decision: $hdr"; fi
 
 echo "--- FINDING 2 fence: only the genesis-sealed council may reach the founder"

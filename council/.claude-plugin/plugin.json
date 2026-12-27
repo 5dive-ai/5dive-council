@@ -1,6 +1,6 @@
 {
   "name": "council",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "A sealed deliberation council: convene, ballots, seat motions, constitutional amendments, founder veto and a tamper-evident lineage. Core keeps the constitution and the human-gate floor; this plugin is the deliberation that amends them.",
   "author": {
     "name": "5dive",
