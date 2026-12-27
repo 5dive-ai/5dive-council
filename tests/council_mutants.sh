@@ -8,6 +8,10 @@
 #   M3 rot-triage loses the gate-file time (task ls has none)   -> council_gate_e2e leg C
 #   M4 an UNMARKED divergence from core's template              -> council_plugin_unit P4
 #   M5 a task row read by SQL again (db/sqlq)                   -> council_plugin_unit P3
+#   M6 a carried motion stops waiting for the stop window       -> council_stop_window_e2e
+#   M7 settle ignores the window's end                          -> council_stop_window_e2e
+#   M8 settle ignores a stop                                    -> council_stop_window_e2e
+#   M9 Theo is our marketing seat again                         -> council_stop_window_e2e
 #
 # Each runs in a throwaway copy of the tree, so the checkout is never touched.
 set -uo pipefail
@@ -29,6 +33,7 @@ baseline() { # <harness> -> 0 green, 1 not
 
 mutant() { # <id> <file> <python-replace-old> <python-replace-new> <harness>
   local id="$1" file="$2" old="$3" new="$4" harness="$5" w="$TMP/$1"
+  [[ -z "${ONLY:-}" || "$ONLY" == "$id" ]] || return 0   # ONLY=M6 runs one, so they can run side by side
   if ! baseline "$harness"; then
     FAIL=$((FAIL+1)); echo "FAIL $id: $harness is not green on the UNMUTATED tree, so its red on the mutant proves nothing ($(grep -m1 -E '^FAIL|fixture missing' "$TMP/base-$harness.log" | cut -c1-110))"; return
   fi
@@ -76,6 +81,23 @@ mutant M5 council/src/council/cmd_council.template.sh \
   "    st=\"\$(_council_task_json \"\$subj\" | jq -r '.status // empty' 2>/dev/null)\" || st=\"\"" \
   "    st=\"\$(db \"SELECT status FROM tasks WHERE ident=\$(sqlq \"\$subj\") LIMIT 1;\" 2>/dev/null)\"" \
   council_plugin_unit
+
+mutant M6 council/src/council/settle.part.sh \
+  '  if (( $(_council_epoch "$ea") > $(_council_now) )); then' \
+  '  if false; then' \
+  council_stop_window_e2e
+mutant M7 council/src/council/settle.part.sh \
+  '    if (( now < $(_council_epoch "$(jq -r '"'.executeAfter'"' <<<"$rec")") )); then waiting=$((waiting+1)); continue; fi' \
+  '    :' \
+  council_stop_window_e2e
+mutant M8 council/src/council/settle.part.sh \
+  '             elif ($stopped | index($r)) != null then "stopped"' \
+  '' \
+  council_stop_window_e2e
+mutant M9 council/src/council/engine.mjs \
+  '  if (known && (known.has(id) || !known.has(alias))) return id' \
+  '' \
+  council_stop_window_e2e
 
 printf '\ncouncil_mutants: %d red as required, %d not\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

@@ -37,6 +37,10 @@ for (const [tok, src, delim] of [['__CONSTITUTION_MJS__', kernel, 'COUNCIL_CONST
   body = body.replace(line, () => src.replace(/\n$/, ''))
 }
 
+const SETTLE = /^__SETTLE__$/m
+if (!SETTLE.test(body)) { console.error('marker __SETTLE__ not found in template'); process.exit(1) }
+body = body.replace(SETTLE, () => read('council/settle.part.sh').replace(/\n$/, ''))
+
 let prelude = read('prelude.sh')
 const HELPERS = /^__INIT_HELPERS__$/m
 if (!HELPERS.test(prelude)) { console.error('marker __INIT_HELPERS__ not found in prelude.sh'); process.exit(1) }

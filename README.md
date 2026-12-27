@@ -27,13 +27,19 @@ changes nothing about how gates are enforced.
 
 **What this plugin is** is the deliberation that *writes* that lineage:
 `convene`, `bench`, `schedule`, `roster`, `promote|demote|expel`, `amend`, `veto`,
-`gate-clear`, `rot-triage`, `record`, `verify`, `sign-vote`, `ballot-tap`.
+`settle`, `gate-clear`, `rot-triage`, `record`, `verify`, `sign-vote`, `ballot-tap`.
 
 **Your existing council keeps working.** The state lives where it always did
 (`/var/lib/5dive/council/`: genesis, lineage, receipts, benches, schedules). A
 lineage sealed by the built-in council verifies under this plugin, and records this
 plugin seals verify under core — `tests/council_plugin_unit.sh` P5 proves both
 directions against the last core release that carried council.
+
+## The owner's stop
+
+When a vote passes, the owner gets a message with a stop button and 15 minutes to use it. Until then a
+passed motion is only *waiting*: nobody is seated, no rule changes. If nobody stops it, the server
+applies it by itself. A stop that comes later, up to 48 hours, takes the change back.
 
 ## Which core you need
 

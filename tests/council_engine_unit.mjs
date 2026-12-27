@@ -230,6 +230,11 @@ ok(resolveSeatAgent({ id: 'lilbro', lens: 'x' }) === 'creative', 'resolveSeatAge
 ok(resolveSeatAgent({ id: 'main', lens: 'x' }) === 'main', 'resolveSeatAgent: an id that IS a registry name resolves to itself')
 ok(resolveSeatAgent({ id: 'theo', agent: 'someone', lens: 'x' }) === 'someone', 'resolveSeatAgent: an explicit seat.agent wins over the alias map')
 ok(resolveSeatAgent('theo') === 'marketing' && resolveSeatAgent('main') === 'main', 'resolveSeatAgent: accepts a bare string id too')
+// DIVE-11840: with the box's real roster in hand, an employee who has the seat's own name IS the seat.
+ok(resolveSeatAgent({ id: 'theo' }, new Set(['theo', 'marcus'])) === 'theo', 'alias: a customer\'s own Theo is Theo')
+ok(resolveSeatAgent('theo', new Set(['theo', 'marketing'])) === 'theo', 'alias: ...even beside an employee called marketing')
+ok(resolveSeatAgent({ id: 'theo' }, new Set(['marketing'])) === 'marketing', 'alias: still a fallback where nobody is called theo')
+ok(resolveSeatAgent({ id: 'theo' }, new Set(['marcus'])) === 'theo', 'alias: an unknown seat is named as itself, not as our marketing')
 ok(resolveSeatAgent(null) === '' && resolveSeatAgent(undefined) === '', 'resolveSeatAgent: null-safe')
 ok(SEAT_AGENT_ALIAS.theo === 'marketing' && SEAT_AGENT_ALIAS.lilbro === 'creative', 'SEAT_AGENT_ALIAS maps the known persona seats')
 // Explicit `agent` remains available for organization-supplied genesis/ad-hoc seats; built-ins

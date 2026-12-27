@@ -16,7 +16,7 @@ pat="${1:-}"
 # core they re-exec themselves under `sudo -n`; the env isolation they source turns
 # `sudo` into a refusing function first, so each would SKIP. Run exactly those as
 # root from here, and everything else as the invoking user, as each was written.
-ROOT_HARNESSES=" council_plugin_unit.sh council_amend_e2e.sh council_ballot_e2e.sh council_gate_e2e.sh council_notify_e2e.sh council_record_e2e.sh council_roster_lineage_e2e.sh council_veto_e2e.sh "
+ROOT_HARNESSES=" council_plugin_unit.sh council_amend_e2e.sh council_ballot_e2e.sh council_gate_e2e.sh council_notify_e2e.sh council_record_e2e.sh council_roster_lineage_e2e.sh council_stop_window_e2e.sh council_veto_e2e.sh "
 as_root() {
   if [[ ${EUID:-$(id -u)} -eq 0 ]]; then "$@"
   else command sudo -n env PATH="$PATH" FIVEDIVE_CORE_DIR="$FIVEDIVE_CORE_DIR" FIVEDIVE_CORE_COUNCIL_DIR="${FIVEDIVE_CORE_COUNCIL_DIR:-}" HOME="${HOME:-/root}" "$@"; fi

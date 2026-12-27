@@ -1,6 +1,23 @@
 # Changes
 
-## Unreleased (DIVE-4893)
+## 1.1.0 (DIVE-11840) — the owner's stop really stops a passed vote
+
+- **A passed motion waits.** promote, demote, expel, amend and gate-clear used to take effect about two
+  seconds after the owner was told they had 15 minutes to stop it. They are now sealed as waiting and
+  change nothing until that window is over. `council settle` applies them; the server runs it every
+  minute, only while something waits.
+- **A late stop undoes.** Up to 48 hours after it was applied, a stop takes that one change back as a
+  new sealed record, or says what is left to undo.
+- **People are told.** The employee who asked and every seat get a message; if the asker cannot be
+  reached they get a task. The log, the receipt file and later votes show it as stopped.
+- **A vote nobody could stop is refused.** A caller who cannot seal the result gets a plain refusal
+  before any seat is asked. It used to print a result with no record and no offer.
+- An employee called Theo or Lilbro is that employee, not our own marketing or creative seat.
+- Fixed: after any stop, the next promote, demote or amend failed with "cannot read the current roster".
+- `--json`: a carried motion now returns `applied` and `state` (`waiting` or `applied`), with
+  `executeAfter` while it waits. A convene returns `waitUntil`.
+
+## Unreleased before 1.1.0 (DIVE-4893)
 
 - Test shim: `5dive --json council …` now reaches this plugin. The shim routed on `$1`, so a
   leading `--json` sent the call to core, which answered with its own built-in council — part of

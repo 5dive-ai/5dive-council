@@ -90,10 +90,12 @@ NEW_DIGEST="$(sha256sum < "$TMP/new.yaml" | awk '{print $1}')"
 A="$("$FIVE" council amend --file="$TMP/new.yaml" --mode=quick --json 2>/dev/null)"
 [[ "$(printf '%s' "$A" | jq -r '.data.carried')" == "true" ]] && ok "amend carried (mock all-approve constitutional motion)" || no "amend did not carry ($A)"
 [[ "$(printf '%s' "$A" | jq -r '.data.motion')" == "constitutional" ]] && ok "amend auto-classified constitutional (2/3 + full quorum)" || no "amend class wrong"
+[[ "$(sha256sum < "$CFILE" | awk '{print $1}')" == "$GEN_DIGEST" ]] && ok "the old constitution stays in force inside the stop window (DIVE-11840)" || no "amend took effect inside the stop window"
+COUNCIL_NOW_EPOCH="$(date -d '+1 hour' +%s)" "$FIVE" council settle >/dev/null 2>&1
 [[ "$(sha256sum < "$CFILE" | awk '{print $1}')" == "$NEW_DIGEST" ]] && ok "on-disk constitution.yaml swapped to the ratified constitution" || no "constitution.yaml not swapped on a carried amend"
 CHAIN_DIGEST="$(jq -r 'select((.record.constitutionDigest // "")!="") | .record.constitutionDigest' "$LIN" | tail -n1)"
 [[ "$CHAIN_DIGEST" == "$NEW_DIGEST" ]] && ok "the new constitution digest is hash-chained into the lineage" || no "amend digest not chained (chain=$CHAIN_DIGEST new=$NEW_DIGEST)"
-[[ "$(wc -l < "$LIN")" == "2" ]] && ok "amend appended exactly one lineage record" || no "amend lineage record count wrong"
+[[ "$(wc -l < "$LIN")" == "3" ]] && ok "amend appended its waiting record and its applied one" || no "amend lineage record count wrong"
 "$FIVE" council verify >/dev/null 2>&1 && ok "verify GREEN after the amendment (live file matches the newly sealed digest)" || no "verify RED after a legit amend"
 
 # --- (3) drift FAILS CLOSED: hand-edit -> verify RED + convene ESCALATE --------------------------

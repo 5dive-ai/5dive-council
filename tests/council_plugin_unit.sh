@@ -134,11 +134,12 @@ else
     "$BIN" verify >/dev/null 2>&1; echo "plugin-verify-core-chain=$?"
     "$BIN" roster --json 2>/dev/null | jq -r '"plugin-roster-seats=\(.data.seatCount)"'
     "$BIN" demote --subject=theo --mode=quick --json >/dev/null 2>&1; echo "plugin-demote=$?"
+    COUNCIL_NOW_EPOCH="$(date -d '+1 hour' +%s)" "$BIN" settle >/dev/null 2>&1   # DIVE-11840: past the stop window
     "$CC/5dive" council verify >/dev/null 2>&1; echo "core-verify-mixed-chain=$?"
     "$BIN" verify >/dev/null 2>&1; echo "plugin-verify-mixed-chain=$?"
     echo "records=$(grep -c . "$S/council/lineage.jsonl")"
   ) > "$TMP/p5.out" 2>&1
-  for want in core-init=0 core-promote=0 plugin-verify-core-chain=0 plugin-roster-seats=4 plugin-demote=0 core-verify-mixed-chain=0 plugin-verify-mixed-chain=0 records=3; do
+  for want in core-init=0 core-promote=0 plugin-verify-core-chain=0 plugin-roster-seats=4 plugin-demote=0 core-verify-mixed-chain=0 plugin-verify-mixed-chain=0 records=4; do
     t "P5 ${want%%=*}" "$want" "$(grep -E "^${want%%=*}=" "$TMP/p5.out")"
   done
   # And the tamper control, so a verify that always says yes cannot pass the arms above.
