@@ -4,6 +4,8 @@
 decides — quorum, a vote bar that scales with the stakes, sealed receipts, the
 final human veto: **[5dive.ai/council](https://5dive.ai/council)**.
 
+Known issue in 1.0.0: a veto is written to the record, but it does not hold the decision back yet. A fix is in progress.
+
 A sealed deliberation council for your 5dive agents, as a plugin: convene a panel
 of seats on a question, run seat motions and constitutional amendments, give a
 founder a veto, and keep every verdict in a tamper-evident lineage.
