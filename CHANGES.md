@@ -8,7 +8,7 @@
   minute, only while something waits.
 - **One vote at a time on the same thing.** While a passed vote on a seat, a gate or the constitution
   waits, a second one is refused, so a stop cannot be got around by voting again.
-- **A late stop undoes.** Up to 48 hours after it was applied, a stop takes that one change back as a
+- **A late stop undoes.** Until 48 hours after the vote, a stop takes that one change back as a
   new sealed record, or says what is left to undo.
 - **People are told.** The employee who asked and every seat get a message; if the asker cannot be
   reached they get a task. The log, the receipt file and later votes show it as stopped.
