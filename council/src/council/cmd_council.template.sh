@@ -748,9 +748,8 @@ _council_veto() {
   [[ -n "$vdigest" ]] || fail "$E_GENERIC" "could not seal the veto record on the gate-proof rail (need root + an enforce key) — veto NOT recorded"
 
   if [[ -w "$COUNCIL_RECEIPTS" ]]; then
-    printf '%s' "$vraw" | jq --arg d "$vdigest" --arg p "$rcpt_digest" --arg s "$stamped" \
-      '{kind:"veto", stampedAt:$s, sealedDigest:$d, prevDigest:$p, tier: .vetoRecord.tier, unwindRequired: .vetoRecord.unwindRequired, record: .vetoRecord, flippedVerdict: .flippedVerdict, canonical: .canonical}' \
-      > "${COUNCIL_RECEIPTS}/veto-${stamped//:/-}.json" 2>/dev/null || true
+    _council_receipt_store veto- "$stamped" "$vdigest" "$(printf '%s' "$vraw" | jq --arg d "$vdigest" --arg p "$rcpt_digest" --arg s "$stamped" \
+      '{kind:"veto", stampedAt:$s, sealedDigest:$d, prevDigest:$p, tier: .vetoRecord.tier, unwindRequired: .vetoRecord.unwindRequired, record: .vetoRecord, flippedVerdict: .flippedVerdict, canonical: .canonical}' 2>/dev/null)" || true
   fi
   # Append to the tamper-evident lineage. CNCL-9 (main gate amendment 1): the jsonl WRAPPER must
   # hash-chain to the LINEAGE head (prevDigest = the last lineage entry's digest, seq = last+1) so
@@ -2254,18 +2253,24 @@ cmd_council() {
         # still surfaces executeAfter + vetoNonceDigest for display/dashboard audit, but exercise no
         # longer TRUSTS them — it reads the binding back out of the verified canonical (fail-closed).
         # The raw nonce never touches the receipt; it is delivered solely to the founder via the ping.
-        printf '%s' "$raw" | jq --arg d "$digest" --arg s "$stamped" --arg ea "$execute_after" --arg nd "$veto_nonce_digest" --arg canon "$canonical" --arg by "$(_council_caller_agent || true)" \
+        local _cv_receipt
+        _cv_receipt="$(printf '%s' "$raw" | jq --arg d "$digest" --arg s "$stamped" --arg ea "$execute_after" --arg nd "$veto_nonce_digest" --arg canon "$canonical" --arg by "$(_council_caller_agent || true)" \
           '{stampedAt:$s, sealedDigest:$d, council, question, disposition, verdict, canonical: $canon}
            + (if ($ea|length)>0 then {executeAfter:$ea} else {} end)
            + (if ($nd|length)>0 then {vetoNonceDigest:$nd} else {} end)
            + (if ((.subject // "")|length)>0 then {subject:.subject} else {} end)
-           + {seats:(.seats // [])} + (if ($by|length)>0 then {convenedBy:$by} else {} end)' \
-          > "${COUNCIL_RECEIPTS}/${stamped//:/-}.json" 2>/dev/null || true
+           + {seats:(.seats // [])} + (if ($by|length)>0 then {convenedBy:$by} else {} end)' 2>/dev/null)" || _cv_receipt=""
+        if ! _council_receipt_store "" "$stamped" "$digest" "$_cv_receipt"; then
+          _cv_receipt_dropped="the convene sealed digest ${digest:0:16}… but its receipt could not be written to ${COUNCIL_RECEIPTS} — the owner was NOT offered a stop, so do not act on this result. Check for free disk space, then vote again."
+          _council_receipt_drop_audit "$_cv_receipt_dropped" || true
+          (( JSON_MODE )) || warn "$_cv_receipt_dropped"
+        fi
         # Fire the founder ping at seal (non-blocking, best-effort). Writes the durable digest-only
         # pings audit (0600) always; the live _tg_send notify (which carries the raw nonce) is
         # skipped under MOCK. The tappable button + its callback -> `council veto exercise` routing
         # is the telegram-plugin leg that pairs with a live genesis (post-seed).
-        if [[ -n "$offer_resolved" ]]; then
+        # DIVE-11840: only for a receipt that is on disk; a tap on any other finds nothing to stop.
+        if [[ -n "$offer_resolved" && -z "$_cv_receipt_dropped" ]]; then
           # DIVE-1644: source the decision text + tally + dissent from the sealed verdict so the
           # founder ping is self-contained (no blind veto). Tally renders "carried A/T approve"
           # where T = approve+reject+escalate (seats voting), plus the reject/escalate split.

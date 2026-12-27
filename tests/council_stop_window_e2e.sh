@@ -142,6 +142,39 @@ part_lapse() { # what must NOT be applied when its time comes
   later "1 hour" settle >/dev/null; is "lapse: a motion of the old council is not applied to the new one" "main,theo" "$(seats)"
   is "lapse: verify" clean "$(verify)"
 }
+part_same_second() { # two votes started in one second: each keeps its record, and the stop on each works
+  seed ss 900; local m r1 n1 r2 n2 d="$TMP/ss-bin" rc
+  mkdir -p "$d"   # pins the second a vote or a stop is stamped with, and nothing else
+  printf '#!/usr/bin/env bash\n[[ "$*" == "-u +%%Y-%%m-%%dT%%H:%%M:%%SZ" ]] && { echo "%s"; exit 0; }\nexec "%s" "$@"\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(command -v date)" > "$d/date"; chmod 755 "$d/date"
+  local PATH="$d:$PATH"
+  m="$(motion promote --subject=codex)"; r1="$(jq -r .data.receiptDigest <<<"$m")"; n1="$(cat "$COUNCIL_VETO_NONCE_SINK")"
+  r2="$("$FIVE" council convene "something else?" --subject=other --mode=quick --json 2>/dev/null | jq -r .data.sealedDigest)"; n2="$(cat "$COUNCIL_VETO_NONCE_SINK")"
+  is "same second: the fixture works, both are stamped alike" 1 "$(jq -r .stampedAt "$STATE_DIR"/council/receipts/2*.json | sort -u | grep -c .)"
+  is "same second: two votes, two receipts" "$(printf '%s\n' "$r1" "$r2" | sort)" "$(jq -r .sealedDigest "$STATE_DIR"/council/receipts/2*.json | sort)"
+  rc=0; printf '%s' "$n1" > "$COUNCIL_VETO_NONCE_SINK"; tap "$r1" >/dev/null || rc=$?; is "same second: the stop on the first is taken" 0 "$rc"
+  rc=0; printf '%s' "$n2" > "$COUNCIL_VETO_NONCE_SINK"; tap "$r2" >/dev/null || rc=$?; is "same second: and the stop on the second" 0 "$rc"
+  is "same second: two stops, two receipts" "$(printf '%s\n' "$r1" "$r2" | sort)" "$(jq -r .prevDigest "$STATE_DIR"/council/receipts/veto-*.json | sort)"
+  later "1 hour" settle >/dev/null; is "same second: the stopped motion is never applied" "main,olivia,theo" "$(seats)"
+  is "same second: verify" clean "$(verify)"
+}
+part_lost_receipt() { # the stop needs the vote's receipt: without it nothing may take effect
+  seed lr 900; local m r rf out rcpts="$STATE_DIR/council/receipts" tell="$TMP/lr-tell"
+  m="$(motion promote --subject=codex)"; r="$(jq -r .data.receiptDigest <<<"$m")"; rf="$(ls "$rcpts"/2*.json)"; mv "$rf" "$TMP/lr.json"
+  printf '#!/usr/bin/env bash\n[[ "$1 $2" == "agent list" ]] && echo '"'"'{"ok":true,"data":[{"name":"main"},{"name":"theo"},{"name":"olivia"}]}'"'"'\n[[ "$1 $2" == "agent send" ]] && printf "%%s\\t%%s\\n" "$3" "$*" >> "%s.sent"\nexit 0\n' "$tell" > "$tell"; chmod 755 "$tell"
+  out="$(COUNCIL_TELL_BIN="$tell" later "1 hour" settle)"
+  is "lost receipt: the motion is not applied" "main,olivia,theo" "$(seats)"
+  grep -q 'not applied: promote codex (the record of this vote is missing' <<<"$out" && ok "lost receipt: settle says why" || no "lost receipt: settle said '$out'"
+  is "lost receipt: sealed as not applied" motion-lapsed "$(tail -n1 "$LIN" | jq -r .kind)"; is "lost receipt: verify" clean "$(verify)"
+  for _ in $(seq 60); do [[ "$(cut -f1 "$tell.sent" 2>/dev/null | sort | paste -sd,)" == main,olivia,theo ]] && break; sleep 0.25; done
+  is "lost receipt: every seat is told which motion" 3 "$(grep -c 'NOT applied.*promote codex' "$tell.sent" 2>/dev/null)"
+  # altered instead of gone
+  motion promote --subject=dev >/dev/null; rf="$(ls "$rcpts"/2*.json)"; jq '.canonical += " "' "$rf" > "$TMP/lr2.json"; cat "$TMP/lr2.json" > "$rf"
+  out="$(later "1 hour" settle)"; is "lost receipt: an altered one does not count either" "main,olivia,theo" "$(seats)"; rm -f "$rf"
+  # a receipt under the old name (the start second alone) is still found, by the stop and by settle
+  m="$(motion promote --subject=dev)"; r="$(jq -r .data.receiptDigest <<<"$m")"; rf="$(ls "$rcpts"/2*.json)"; mv "$rf" "$rcpts/$(jq -r '.stampedAt|gsub(":";"-")' "$rf").json"
+  later "1 hour" settle >/dev/null; is "old name: settle finds the receipt" "dev,main,olivia,theo" "$(seats)"
+  COUNCIL_NOW_EPOCH="$(date -d '+2 hours' +%s)" tap "$r" >/dev/null; is "old name: so does the stop" "main,olivia,theo" "$(seats)"
+}
 part_refuse() { # ACCEPT: a vote that cannot be sealed is refused in plain words, before any seat votes
   seed rf 900; local out rc=0
   mkdir -p "$TMP/bin"; printf '#!/usr/bin/env bash\n[[ "$1 $2" == "gate-proof sign" ]] && exit 1\nexec "%s" "$@"\n' "$FIVE" > "$TMP/bin/noseal"; chmod 755 "$TMP/bin/noseal"
@@ -202,8 +235,8 @@ part_gate_race() { # two votes started together: a whole other vote on the gate 
   is "race/gate: verify" clean "$(verify)"
 }
 
-parts=(promote_stopped promote_untouched amend late plain lapse refuse gate_stopped gate_applied gate_race)
-floor=76
+parts=(promote_stopped promote_untouched amend late plain lapse same_second lost_receipt refuse gate_stopped gate_applied gate_race)
+floor=91
 # PARTS="gate_race late" runs only those, for a quick local look; the arm-count floor is for the whole file.
 if [[ -n "${PARTS:-}" ]]; then read -ra parts <<<"$PARTS"; floor=1; fi
 # Three at a time: every seal starts the whole CLI, and seven at once swamps a small shared box.

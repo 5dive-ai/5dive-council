@@ -77,6 +77,19 @@ _council_waits_until() { # <motion kind> <subject>
     first(.[] | .record | select((.motion.kind|group) == ($k|group) and ($k == "amend" or .motion.subject == $s)) | .executeAfter) // empty'
 }
 
+# Store one receipt under a name of its own and never over another. The name used to be the vote's
+# start second alone, so two votes started in one second left one file, and the owner's stop of the
+# other found nothing to stop. Readers go by what is IN the file, so the old names still work.
+# rc 1 = this receipt is not on disk.
+_council_receipt_store() { # <"" | veto-> <stampedAt> <sealed digest> <json>
+  local f="${COUNCIL_RECEIPTS}/${1}${2//:/-}-${3}.json"
+  [[ -n "$3" && -n "$4" ]] || return 1
+  if ( set -C; printf '%s\n' "$4" > "$f" ) 2>/dev/null; then return 0; fi
+  # Taken: only this same receipt may already be there. A file cut short by a full disk goes away.
+  [[ "$(jq -r '.sealedDigest // empty' "$f" 2>/dev/null)" != "$3" ]] || return 0
+  jq -e . "$f" >/dev/null 2>&1 || rm -f "${f:?}" 2>/dev/null || true
+  return 1
+}
 _council_receipt_file() { # <full sealed digest> -> path
   local f
   for f in "$COUNCIL_RECEIPTS"/*.json; do
@@ -98,6 +111,22 @@ _council_hold_until() { # <dir> <verdict json> <receipt digest>
   ea="$(printf '%s' "$canon" | node "$1/cli.mjs" read-binding --canonical=- | jq -r '.executeAfter // empty')"
   (( $(_council_epoch "$ea") > 0 )) || return 1
   printf '%s' "$ea"
+}
+
+# Could the owner still have stopped this vote? The veto verb needs the vote's own receipt, so a
+# change whose receipt is gone or altered must not take effect. rc 0 = yes; rc 1 = no, _CA_WHY says
+# why; rc 2 = the seal cannot be reached, try again later.
+_council_stoppable() { # <receipt digest>
+  local rf canon seal
+  _CA_WHY="the record of this vote is missing, so the owner could not have stopped it; vote again if it is still wanted"
+  rf="$(_council_receipt_file "$1")" || return 1
+  canon="$(jq -r '.canonical // empty' "$rf" 2>/dev/null)" || canon=""
+  _CA_WHY="the record of this vote was changed, so the owner could not have stopped it; vote again if it is still wanted"
+  [[ -n "$canon" ]] || return 1
+  seal="$(printf '%s' "$canon" | _council_seal_stdin)" || seal=""
+  [[ -n "$seal" ]] || return 2
+  [[ "$seal" == "$1" ]] || return 1
+  _CA_WHY=""
 }
 
 # Seal a built {record, canonical} and append it. Under the lock. Prints the digest.
@@ -300,7 +329,11 @@ _council_settle() {
       rc=1; why="its record was changed after it was sealed"; _council_veto_audit "pending-tampered" "$(jq -r '.digest' <<<"$p")"
     elif jq -se --argjson q "$(jq '.seq' <<<"$p")" 'any(.[]; .kind=="genesis" and .seq > $q)' "$COUNCIL_LINEAGE" >/dev/null; then
       rc=1; why="the council was set up again while this waited"
-    else _council_apply_motion "$dir" "$rec" || rc=$?; why="$_CA_WHY"; fi
+    else
+      _council_stoppable "$r" || rc=$?
+      if (( rc == 0 )); then _council_apply_motion "$dir" "$rec" || rc=$?; fi
+      why="$_CA_WHY"
+    fi
     if (( rc > 1 )); then waiting=$((waiting+1)); warn "could not apply $(jq -r '.motion.kind' <<<"$rec") yet; it stays pending"; continue; fi
     local kind=""
     if (( rc == 1 )); then kind=motion-lapsed
@@ -379,13 +412,20 @@ _council_stop_notify() {
   for a in "$@"; do case "$a" in --receipt=*) receipt="${a#--receipt=}" ;; --event=*) event="${a#--event=}" ;; --detail=*) detail="${a#--detail=}" ;; esac; done
   [[ "$(id -u)" -eq 0 ]] || fail "$E_PERMISSION" "council stop-notify is run by the council itself"
   local rf what asker seats agents msg bin title
-  rf="$(_council_receipt_file "$receipt")" || fail "$E_NOT_FOUND" "no such council receipt"
+  # A motion dropped because its receipt is gone is still named, from the chain. Who asked is not in there.
+  rf="$(_council_receipt_file "$receipt")" || rf=""
+  [[ -n "$rf" || "$event" == lapsed ]] || fail "$E_NOT_FOUND" "no such council receipt"
   bin="$(_council_bin)"
   # Offline-test capture only, double-gated like the other seams.
   if [[ -n "${COUNCIL_MOCK:-}" && -n "${COUNCIL_TELL_BIN:-}" ]]; then bin="$COUNCIL_TELL_BIN"; fi
-  what="$(jq -r '.question // "" | gsub("\\s+";" ") | .[0:300]' "$rf")"
-  asker="$(jq -r '.convenedBy // empty' "$rf")"
-  seats="$(jq -c '.seats // empty' "$rf")"; [[ -n "$seats" ]] || seats="$(_council_current_seats)"
+  if [[ -n "$rf" ]]; then
+    what="$(jq -r '.question // "" | gsub("\\s+";" ") | .[0:300]' "$rf")"
+    asker="$(jq -r '.convenedBy // empty' "$rf")"; seats="$(jq -c '.seats // empty' "$rf")"
+  else
+    what="$(jq -r --arg r "$receipt" 'select(.kind=="motion-pending" and .record.receiptDigest==$r) | "\(.record.motion.kind) \(.record.motion.subject // "")"' "$COUNCIL_LINEAGE" | head -n1)"
+    asker=""; seats=""
+  fi
+  [[ -n "$seats" ]] || seats="$(_council_current_seats)"
   agents="$(COUNCIL_5DIVE_BIN="$bin" node "$dir/cli.mjs" seat-agents --seats-json="$seats" | jq -r '.[]')" || agents=""
   if [[ "$event" == lapsed ]]; then
     title="A council vote you asked for passed but was not applied"

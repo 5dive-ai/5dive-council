@@ -8,6 +8,10 @@
   minute, only while something waits.
 - **One vote at a time on the same thing.** While a passed vote on a seat, a gate or the constitution
   waits, a second one is refused, so a stop cannot be got around by voting again.
+- **Every vote keeps its own record.** Two votes started in the same second used to share one receipt
+  file, so the owner's stop of one of them found nothing. Receipt names now carry the vote's digest and
+  are never written over; the old names are still read. A waiting change whose receipt is missing or
+  altered is not applied, and the seats are told.
 - **A late stop undoes.** Until 48 hours after the vote, a stop takes that one change back as a
   new sealed record, or says what is left to undo.
 - **People are told.** The employee who asked and every seat get a message; if the asker cannot be

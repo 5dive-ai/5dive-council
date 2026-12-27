@@ -5041,9 +5041,8 @@ _council_veto() {
   [[ -n "$vdigest" ]] || fail "$E_GENERIC" "could not seal the veto record on the gate-proof rail (need root + an enforce key) — veto NOT recorded"
 
   if [[ -w "$COUNCIL_RECEIPTS" ]]; then
-    printf '%s' "$vraw" | jq --arg d "$vdigest" --arg p "$rcpt_digest" --arg s "$stamped" \
-      '{kind:"veto", stampedAt:$s, sealedDigest:$d, prevDigest:$p, tier: .vetoRecord.tier, unwindRequired: .vetoRecord.unwindRequired, record: .vetoRecord, flippedVerdict: .flippedVerdict, canonical: .canonical}' \
-      > "${COUNCIL_RECEIPTS}/veto-${stamped//:/-}.json" 2>/dev/null || true
+    _council_receipt_store veto- "$stamped" "$vdigest" "$(printf '%s' "$vraw" | jq --arg d "$vdigest" --arg p "$rcpt_digest" --arg s "$stamped" \
+      '{kind:"veto", stampedAt:$s, sealedDigest:$d, prevDigest:$p, tier: .vetoRecord.tier, unwindRequired: .vetoRecord.unwindRequired, record: .vetoRecord, flippedVerdict: .flippedVerdict, canonical: .canonical}' 2>/dev/null)" || true
   fi
   # Append to the tamper-evident lineage. CNCL-9 (main gate amendment 1): the jsonl WRAPPER must
   # hash-chain to the LINEAGE head (prevDigest = the last lineage entry's digest, seq = last+1) so
@@ -5682,6 +5681,19 @@ _council_waits_until() { # <motion kind> <subject>
     first(.[] | .record | select((.motion.kind|group) == ($k|group) and ($k == "amend" or .motion.subject == $s)) | .executeAfter) // empty'
 }
 
+# Store one receipt under a name of its own and never over another. The name used to be the vote's
+# start second alone, so two votes started in one second left one file, and the owner's stop of the
+# other found nothing to stop. Readers go by what is IN the file, so the old names still work.
+# rc 1 = this receipt is not on disk.
+_council_receipt_store() { # <"" | veto-> <stampedAt> <sealed digest> <json>
+  local f="${COUNCIL_RECEIPTS}/${1}${2//:/-}-${3}.json"
+  [[ -n "$3" && -n "$4" ]] || return 1
+  if ( set -C; printf '%s\n' "$4" > "$f" ) 2>/dev/null; then return 0; fi
+  # Taken: only this same receipt may already be there. A file cut short by a full disk goes away.
+  [[ "$(jq -r '.sealedDigest // empty' "$f" 2>/dev/null)" != "$3" ]] || return 0
+  jq -e . "$f" >/dev/null 2>&1 || rm -f "${f:?}" 2>/dev/null || true
+  return 1
+}
 _council_receipt_file() { # <full sealed digest> -> path
   local f
   for f in "$COUNCIL_RECEIPTS"/*.json; do
@@ -5703,6 +5715,22 @@ _council_hold_until() { # <dir> <verdict json> <receipt digest>
   ea="$(printf '%s' "$canon" | node "$1/cli.mjs" read-binding --canonical=- | jq -r '.executeAfter // empty')"
   (( $(_council_epoch "$ea") > 0 )) || return 1
   printf '%s' "$ea"
+}
+
+# Could the owner still have stopped this vote? The veto verb needs the vote's own receipt, so a
+# change whose receipt is gone or altered must not take effect. rc 0 = yes; rc 1 = no, _CA_WHY says
+# why; rc 2 = the seal cannot be reached, try again later.
+_council_stoppable() { # <receipt digest>
+  local rf canon seal
+  _CA_WHY="the record of this vote is missing, so the owner could not have stopped it; vote again if it is still wanted"
+  rf="$(_council_receipt_file "$1")" || return 1
+  canon="$(jq -r '.canonical // empty' "$rf" 2>/dev/null)" || canon=""
+  _CA_WHY="the record of this vote was changed, so the owner could not have stopped it; vote again if it is still wanted"
+  [[ -n "$canon" ]] || return 1
+  seal="$(printf '%s' "$canon" | _council_seal_stdin)" || seal=""
+  [[ -n "$seal" ]] || return 2
+  [[ "$seal" == "$1" ]] || return 1
+  _CA_WHY=""
 }
 
 # Seal a built {record, canonical} and append it. Under the lock. Prints the digest.
@@ -5905,7 +5933,11 @@ _council_settle() {
       rc=1; why="its record was changed after it was sealed"; _council_veto_audit "pending-tampered" "$(jq -r '.digest' <<<"$p")"
     elif jq -se --argjson q "$(jq '.seq' <<<"$p")" 'any(.[]; .kind=="genesis" and .seq > $q)' "$COUNCIL_LINEAGE" >/dev/null; then
       rc=1; why="the council was set up again while this waited"
-    else _council_apply_motion "$dir" "$rec" || rc=$?; why="$_CA_WHY"; fi
+    else
+      _council_stoppable "$r" || rc=$?
+      if (( rc == 0 )); then _council_apply_motion "$dir" "$rec" || rc=$?; fi
+      why="$_CA_WHY"
+    fi
     if (( rc > 1 )); then waiting=$((waiting+1)); warn "could not apply $(jq -r '.motion.kind' <<<"$rec") yet; it stays pending"; continue; fi
     local kind=""
     if (( rc == 1 )); then kind=motion-lapsed
@@ -5984,13 +6016,20 @@ _council_stop_notify() {
   for a in "$@"; do case "$a" in --receipt=*) receipt="${a#--receipt=}" ;; --event=*) event="${a#--event=}" ;; --detail=*) detail="${a#--detail=}" ;; esac; done
   [[ "$(id -u)" -eq 0 ]] || fail "$E_PERMISSION" "council stop-notify is run by the council itself"
   local rf what asker seats agents msg bin title
-  rf="$(_council_receipt_file "$receipt")" || fail "$E_NOT_FOUND" "no such council receipt"
+  # A motion dropped because its receipt is gone is still named, from the chain. Who asked is not in there.
+  rf="$(_council_receipt_file "$receipt")" || rf=""
+  [[ -n "$rf" || "$event" == lapsed ]] || fail "$E_NOT_FOUND" "no such council receipt"
   bin="$(_council_bin)"
   # Offline-test capture only, double-gated like the other seams.
   if [[ -n "${COUNCIL_MOCK:-}" && -n "${COUNCIL_TELL_BIN:-}" ]]; then bin="$COUNCIL_TELL_BIN"; fi
-  what="$(jq -r '.question // "" | gsub("\\s+";" ") | .[0:300]' "$rf")"
-  asker="$(jq -r '.convenedBy // empty' "$rf")"
-  seats="$(jq -c '.seats // empty' "$rf")"; [[ -n "$seats" ]] || seats="$(_council_current_seats)"
+  if [[ -n "$rf" ]]; then
+    what="$(jq -r '.question // "" | gsub("\\s+";" ") | .[0:300]' "$rf")"
+    asker="$(jq -r '.convenedBy // empty' "$rf")"; seats="$(jq -c '.seats // empty' "$rf")"
+  else
+    what="$(jq -r --arg r "$receipt" 'select(.kind=="motion-pending" and .record.receiptDigest==$r) | "\(.record.motion.kind) \(.record.motion.subject // "")"' "$COUNCIL_LINEAGE" | head -n1)"
+    asker=""; seats=""
+  fi
+  [[ -n "$seats" ]] || seats="$(_council_current_seats)"
   agents="$(COUNCIL_5DIVE_BIN="$bin" node "$dir/cli.mjs" seat-agents --seats-json="$seats" | jq -r '.[]')" || agents=""
   if [[ "$event" == lapsed ]]; then
     title="A council vote you asked for passed but was not applied"
@@ -6949,18 +6988,24 @@ cmd_council() {
         # still surfaces executeAfter + vetoNonceDigest for display/dashboard audit, but exercise no
         # longer TRUSTS them — it reads the binding back out of the verified canonical (fail-closed).
         # The raw nonce never touches the receipt; it is delivered solely to the founder via the ping.
-        printf '%s' "$raw" | jq --arg d "$digest" --arg s "$stamped" --arg ea "$execute_after" --arg nd "$veto_nonce_digest" --arg canon "$canonical" --arg by "$(_council_caller_agent || true)" \
+        local _cv_receipt
+        _cv_receipt="$(printf '%s' "$raw" | jq --arg d "$digest" --arg s "$stamped" --arg ea "$execute_after" --arg nd "$veto_nonce_digest" --arg canon "$canonical" --arg by "$(_council_caller_agent || true)" \
           '{stampedAt:$s, sealedDigest:$d, council, question, disposition, verdict, canonical: $canon}
            + (if ($ea|length)>0 then {executeAfter:$ea} else {} end)
            + (if ($nd|length)>0 then {vetoNonceDigest:$nd} else {} end)
            + (if ((.subject // "")|length)>0 then {subject:.subject} else {} end)
-           + {seats:(.seats // [])} + (if ($by|length)>0 then {convenedBy:$by} else {} end)' \
-          > "${COUNCIL_RECEIPTS}/${stamped//:/-}.json" 2>/dev/null || true
+           + {seats:(.seats // [])} + (if ($by|length)>0 then {convenedBy:$by} else {} end)' 2>/dev/null)" || _cv_receipt=""
+        if ! _council_receipt_store "" "$stamped" "$digest" "$_cv_receipt"; then
+          _cv_receipt_dropped="the convene sealed digest ${digest:0:16}… but its receipt could not be written to ${COUNCIL_RECEIPTS} — the owner was NOT offered a stop, so do not act on this result. Check for free disk space, then vote again."
+          _council_receipt_drop_audit "$_cv_receipt_dropped" || true
+          (( JSON_MODE )) || warn "$_cv_receipt_dropped"
+        fi
         # Fire the founder ping at seal (non-blocking, best-effort). Writes the durable digest-only
         # pings audit (0600) always; the live _tg_send notify (which carries the raw nonce) is
         # skipped under MOCK. The tappable button + its callback -> `council veto exercise` routing
         # is the telegram-plugin leg that pairs with a live genesis (post-seed).
-        if [[ -n "$offer_resolved" ]]; then
+        # DIVE-11840: only for a receipt that is on disk; a tap on any other finds nothing to stop.
+        if [[ -n "$offer_resolved" && -z "$_cv_receipt_dropped" ]]; then
           # DIVE-1644: source the decision text + tally + dissent from the sealed verdict so the
           # founder ping is self-contained (no blind veto). Tally renders "carried A/T approve"
           # where T = approve+reject+escalate (seats voting), plus the reject/escalate split.

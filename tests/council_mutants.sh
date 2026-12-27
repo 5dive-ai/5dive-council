@@ -14,6 +14,8 @@
 #   M9 Theo is our marketing seat again                         -> council_stop_window_e2e
 #   M10 a second gate-clear is let in while one waits           -> council_stop_window_e2e
 #   M11 the re-check under the lock is gone                     -> council_stop_window_e2e
+#   M12 a receipt is named by its second alone again            -> council_stop_window_e2e
+#   M13 settle applies a motion whose receipt is gone           -> council_stop_window_e2e
 #
 # Each runs in a throwaway copy of the tree, so the checkout is never touched.
 set -uo pipefail
@@ -108,6 +110,15 @@ mutant M10 council/src/council/cmd_council.template.sh \
 mutant M11 council/src/council/settle.part.sh \
   '  if [[ -n "$waits" ]]; then' \
   '  if false; then' \
+  council_stop_window_e2e
+mutant M12 council/src/council/settle.part.sh \
+  '${1}${2//:/-}-${3}.json' \
+  '${1}${2//:/-}.json' \
+  council_stop_window_e2e
+mutant M13 council/src/council/settle.part.sh \
+  '      _council_stoppable "$r" || rc=$?
+' \
+  '' \
   council_stop_window_e2e
 
 printf '\ncouncil_mutants: %d red as required, %d not\n' "$PASS" "$FAIL"
