@@ -1156,8 +1156,12 @@ _council_gate_clear() {
     esac; shift
   done
   [[ -n "$id" ]] || fail "$E_USAGE" "gate-clear needs a task id: 5dive council gate-clear <task|DIVE-N>"
+  # DIVE-11840: finish anything overdue first; it may be this very gate.
+  if [[ -w "$COUNCIL_DIR" ]]; then _council_settle "$dir" --quiet; fi
   local gate; gate="$(_council_gate_json "$dir" "$id")" || fail "$E_NOT_FOUND" "no such task: $id"
+  id="$(jq -r '.ident' <<<"$gate")"   # one name per gate, so a vote on "12" and on "DIVE-12" is the same vote
   [[ "$(printf '%s' "$gate" | jq -r '.live')" == "1" ]] || fail "$E_VALIDATION" "$id has no open human gate to clear (already answered, or not a gate)"
+  _council_gate_free "$id"
 
   # Phase 1 — escalate-only guardrail (never convene a hard-gate class).
   local plan1 clearable; plan1="$(node "$dir/cli.mjs" gate-map --gate="$gate")" || fail "$E_GENERIC" "gate-map failed"
@@ -1187,7 +1191,15 @@ _council_gate_clear() {
       return 0
     fi
   fi
+  # An ad-hoc vote (--seats) makes no stop offer, so it must not answer a gate whose stop is still open.
+  [[ "$action" != clear ]] || _council_gate_free "$id"
   _council_emit_gate_result "$dry" "$action" "$id" "receipt ${digest:0:16}…" "$cmd"
+}
+# Refuse while a passed vote on this gate waits: until its window ends the owner's stop must be able to hold.
+_council_gate_free() { # <task ident>
+  [[ -r "$COUNCIL_LINEAGE" ]] || return 0
+  local waits; waits="$(_council_waits_until gate-clear "$1")"
+  [[ -z "$waits" ]] || fail "$E_CONFLICT" "a passed vote to clear $1 is already waiting until $waits (the owner can stop it until then) — see: 5dive council log"
 }
 
 # Execute (or, on --dry-run, just print) a gate-map command. The command is a self-contained
@@ -1554,7 +1566,7 @@ _council_motion() {
   _council_settle "$dir" --quiet
   local head_seats; head_seats="$(_council_current_seats)"
   [[ -n "$head_seats" && "$head_seats" != "[]" ]] || fail "$E_GENERIC" "cannot read the current roster from the sealed lineage (fail-closed)"
-  local waits; waits="$(_council_waiting | jq -r --arg s "$subject" 'first(.[] | select(.record.motion.subject==$s) | .record.executeAfter) // empty')"
+  local waits; waits="$(_council_waits_until "$kind" "$subject")"
   [[ -z "$waits" ]] || fail "$E_CONFLICT" "a passed vote about '$subject' is already waiting until $waits (the owner can stop it until then) — see: 5dive council log"
 
   # PLAN — classify + recuse + build the deliberation question (fail-closed on a bad subject).
@@ -1647,7 +1659,7 @@ _council_amend() {
   local head_seats; head_seats="$(_council_current_seats)"
   [[ -n "$head_seats" && "$head_seats" != "[]" ]] || fail "$E_GENERIC" "cannot read the current roster from the sealed lineage (fail-closed)"
   # One at a time: seats vote on a diff against the text in force, and a waiting one would change it.
-  local waits; waits="$(_council_waiting | jq -r 'first(.[] | select(.record.motion.kind=="amend") | .record.executeAfter) // empty')"
+  local waits; waits="$(_council_waits_until amend)"
   [[ -z "$waits" ]] || fail "$E_CONFLICT" "a passed amendment is already waiting until $waits (the owner can stop it until then) — propose this one after that"
 
   local plan question _amend_rc

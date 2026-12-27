@@ -6,6 +6,8 @@
   seconds after the owner was told they had 15 minutes to stop it. They are now sealed as waiting and
   change nothing until that window is over. `council settle` applies them; the server runs it every
   minute, only while something waits.
+- **One vote at a time on the same thing.** While a passed vote on a seat, a gate or the constitution
+  waits, a second one is refused, so a stop cannot be got around by voting again.
 - **A late stop undoes.** Up to 48 hours after it was applied, a stop takes that one change back as a
   new sealed record, or says what is left to undo.
 - **People are told.** The employee who asked and every seat get a message; if the asker cannot be

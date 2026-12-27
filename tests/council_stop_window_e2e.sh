@@ -12,7 +12,7 @@ set -uo pipefail
 trap 'rc=$?; [[ -z "${TMP:-}" ]] || rm -rf "${TMP:?}"; echo "HARNESS-RC=$rc"' EXIT
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
 FIVE="$ROOT/5dive"
-for b in node jq openssl sha256sum flock setsid; do command -v "$b" >/dev/null 2>&1 || { echo "SKIP: $b not on PATH"; exit 0; }; done
+for b in node jq openssl sha256sum flock setsid sqlite3; do command -v "$b" >/dev/null 2>&1 || { echo "SKIP: $b not on PATH"; exit 0; }; done
 [[ -x "$FIVE" ]] || { echo "SKIP: built ./5dive not found"; exit 0; }
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   if sudo -n true 2>/dev/null; then exec sudo -n env PATH="$PATH" bash "$0" "$@"; fi
@@ -151,7 +151,61 @@ part_refuse() { # ACCEPT: a vote that cannot be sealed is refused in plain words
   ! grep -q disposition <<<"$out" && ok "refuse: prints no result to act on" || no "refuse: still printed a result"
 }
 
-parts=(promote_stopped promote_untouched amend late plain lapse refuse)
+# gate-clear on the PRIMARY council (no --seats: an ad-hoc vote makes no stop offer and never waits).
+mkgate() { # an open tier-1 gate on this part's own board -> its ident
+  local i; i="$("$FIVE" task add "rename a helper" --json 2>/dev/null | jq -r '.data.ident // .data.id // empty')"
+  "$FIVE" task need "$i" --type=decision --tier=1 --ask="Rename the internal helper fn from foo to bar?" --recommend=yes --options="yes|no" \
+    --ask-ok="fixture grades council routing, not capability classification" >/dev/null 2>&1
+  printf '%s' "$i"
+}
+gseed() { seed "$1" 900; export TASKS_DB="$STATE_DIR/tasks.db"; fixture_box_verify_policy always || no "$1: board fixture"; G="$(mkgate)"; [[ -n "$G" ]] || no "$1: no gate"; }
+answer() { sqlite3 "$TASKS_DB" "SELECT CASE WHEN need_answered_at IS NULL THEN 'open' ELSE COALESCE(need_answer,'') END FROM tasks WHERE ident='$G';"; }
+kinds() { jq -r .kind "$LIN" | paste -sd,; }
+receipts() { ls "$STATE_DIR/council/receipts/" | grep -vc '^veto-'; }
+
+part_gate_stopped() { # a stop holds for a gate, and no second vote can get around it
+  gseed gs; local m r n
+  m="$(motion gate-clear "$G")"; r="$(jq -r .data.receiptDigest <<<"$m")"
+  is "stop/gate: the verb says waiting" "false waiting" "$(jq -r '.data|"\(.applied) \(.state)"' <<<"$m")"
+  "$FIVE" council settle >/dev/null; is "stop/gate: not answered while it waits" open "$(answer)"
+  n="$(receipts)"
+  "$FIVE" council gate-clear "$G" --mode=quick >/dev/null 2>&1; is "stop/gate: a second vote is refused while one waits" 5 $?
+  "$FIVE" council gate-clear "${G##*-}" --mode=quick >/dev/null 2>&1; is "stop/gate: also under the gate's bare number" 5 $?
+  "$FIVE" council gate-clear "$G" --seats="main:chair,theo,olivia" --mode=quick >/dev/null 2>&1; is "stop/gate: and as an ad-hoc vote, which nobody could stop" 5 $?
+  is "stop/gate: refused before any seat is asked" "$n" "$(receipts)"
+  tap "$r" >/dev/null; later "1 hour" settle >/dev/null; later "3 days" settle >/dev/null
+  is "stop/gate: a stopped vote never answers the gate" open "$(answer)"
+  is "stop/gate: the record holds one vote and one stop" "genesis,motion-pending,veto" "$(kinds)"; is "stop/gate: verify" clean "$(verify)"
+}
+part_gate_applied() { # untouched: answered once, after the window. A human who answers first wins.
+  gseed ga; motion gate-clear "$G" >/dev/null
+  later "1 hour" settle >/dev/null
+  [[ "$(answer)" == "[council] yes"* ]] && ok "wait/gate: answered by the council after the window" || no "wait/gate: answer is '$(answer)'"
+  later "1 hour" settle >/dev/null; is "wait/gate: applied once" "genesis,motion-pending,motion-applied" "$(kinds)"; is "wait/gate: verify" clean "$(verify)"
+  G="$(mkgate)"; motion gate-clear "$G" >/dev/null; "$FIVE" task answer "$G" --value=no >/dev/null 2>&1
+  is "lapse/gate: a human answers while it waits" no "$(answer)"
+  local out; out="$(later "1 hour" settle)"; is "lapse/gate: the human's answer stands" no "$(answer)"
+  grep -q "not applied: gate-clear $G ($G was already answered)" <<<"$out" && ok "lapse/gate: settle says why" || no "lapse/gate: settle said '$out'"
+  is "lapse/gate: sealed as lapsed" motion-lapsed "$(tail -n1 "$LIN" | jq -r .kind)"; is "lapse/gate: verify" clean "$(verify)"
+}
+part_gate_race() { # two votes started together: a whole other vote on the gate passes while ours is out with the seats
+  gseed gr; local stub="$TMP/race" a rc
+  for a in "" "--seats=main:chair,theo,olivia"; do
+    [[ -z "$a" ]] || { G="$(mkgate)"; rm -f "$stub.done"; }
+    printf '#!/usr/bin/env bash\nif [[ "$1 $2" == "council convene" && ! -e "%s.done" ]]; then : > "%s.done"; COUNCIL_5DIVE_BIN="%s" "%s" council gate-clear "%s" --mode=quick >/dev/null 2>&1; fi\nexec "%s" "$@"\n' \
+      "$stub" "$stub" "$FIVE" "$FIVE" "$G" "$FIVE" > "$stub"; chmod 755 "$stub"
+    rc=0; COUNCIL_5DIVE_BIN="$stub" "$ROOT/council/bin/council" gate-clear "$G" --mode=quick ${a:+"$a"} >/dev/null 2>&1 || rc=$?
+    is "race/gate${a:+ (ad-hoc)}: the vote that finishes second is refused" 5 "$rc"
+    is "race/gate${a:+ (ad-hoc)}: the gate is still open" open "$(answer)"
+    is "race/gate${a:+ (ad-hoc)}: exactly one vote waits for it" 1 "$(jq -r --arg g "$G" 'select(.kind=="motion-pending" and .record.motion.subject==$g).kind' "$LIN" | grep -c .)"
+  done
+  is "race/gate: verify" clean "$(verify)"
+}
+
+parts=(promote_stopped promote_untouched amend late plain lapse refuse gate_stopped gate_applied gate_race)
+floor=76
+# PARTS="gate_race late" runs only those, for a quick local look; the arm-count floor is for the whole file.
+if [[ -n "${PARTS:-}" ]]; then read -ra parts <<<"$PARTS"; floor=1; fi
 # Three at a time: every seal starts the whole CLI, and seven at once swamps a small shared box.
 for p in "${parts[@]}"; do
   while (( $(jobs -rp | wc -l) >= 3 )); do wait -n; done
@@ -161,4 +215,4 @@ for p in "${parts[@]}"; do cat "$TMP/$p.out"; done > "$TMP/all.out"; cat "$TMP/a
 pass="$(grep -c '^  ok: ' "$TMP/all.out")"; fail="$(grep -c '^  FAIL: ' "$TMP/all.out")"
 echo "DIVE-11840 stop window e2e: $pass passed, $fail failed"
 # A part that dies early prints fewer arms, not a failure: hold the count too.
-[[ "$fail" -eq 0 && "$pass" -ge 50 ]]
+[[ "$fail" -eq 0 && "$pass" -ge "$floor" ]]

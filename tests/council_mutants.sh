@@ -12,6 +12,8 @@
 #   M7 settle ignores the window's end                          -> council_stop_window_e2e
 #   M8 settle ignores a stop                                    -> council_stop_window_e2e
 #   M9 Theo is our marketing seat again                         -> council_stop_window_e2e
+#   M10 a second gate-clear is let in while one waits           -> council_stop_window_e2e
+#   M11 the re-check under the lock is gone                     -> council_stop_window_e2e
 #
 # Each runs in a throwaway copy of the tree, so the checkout is never touched.
 set -uo pipefail
@@ -97,6 +99,15 @@ mutant M8 council/src/council/settle.part.sh \
 mutant M9 council/src/council/engine.mjs \
   '  if (known && (known.has(id) || !known.has(alias))) return id' \
   '' \
+  council_stop_window_e2e
+mutant M10 council/src/council/cmd_council.template.sh \
+  '  _council_gate_free "$id"
+' \
+  '' \
+  council_stop_window_e2e
+mutant M11 council/src/council/settle.part.sh \
+  '  if [[ -n "$waits" ]]; then' \
+  '  if false; then' \
   council_stop_window_e2e
 
 printf '\ncouncil_mutants: %d red as required, %d not\n' "$PASS" "$FAIL"

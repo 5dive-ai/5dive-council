@@ -69,6 +69,13 @@ _council_pending_states() {
              else "waiting" end)} ]' "$COUNCIL_LINEAGE" 2>/dev/null
 }
 _council_waiting() { _council_pending_states | jq -c '[.[] | select(.state=="waiting")]'; }
+# When a carried vote on the SAME thing is still waiting, the end of its window; else nothing. A second
+# one must never join it: the owner's stop names one vote, and the other would still be applied.
+_council_waits_until() { # <motion kind> <subject>
+  _council_waiting | jq -r --arg k "$1" --arg s "${2:-}" '
+    def group: if IN("amend","gate-clear") then . else "seat" end;
+    first(.[] | .record | select((.motion.kind|group) == ($k|group) and ($k == "amend" or .motion.subject == $s)) | .executeAfter) // empty'
+}
 
 _council_receipt_file() { # <full sealed digest> -> path
   local f
@@ -324,6 +331,12 @@ _council_carry() { # <dir> <label> <spec json: motion,verdict,receiptDigest,...>
   ea="$(_council_hold_until "$dir" "$(jq -c '.verdict' <<<"$spec")" "$receipt")" \
     || fail "$E_GENERIC" "$label passed, but the record of the owner's stop window cannot be read — nothing was changed"
   _council_lock || fail "$E_CONFLICT" "$label passed, but another council command is holding the record — nothing was changed; vote again"
+  # Again, now under the lock: two votes started together both saw nothing waiting.
+  local waits; waits="$(_council_waits_until "$(jq -r '.motion.kind' <<<"$spec")" "$(jq -r '.motion.subject // ""' <<<"$spec")")"
+  if [[ -n "$waits" ]]; then
+    _council_drop_proposed "$(jq -r '.candidateDigest // ""' <<<"$spec")"
+    fail "$E_CONFLICT" "$label passed, but an earlier vote on the same thing is already waiting until $waits — this one changes nothing"
+  fi
   if (( $(_council_epoch "$ea") > $(_council_now) )); then
     digest="$(_council_settlement_append "$dir" "$(jq -c --arg ea "$ea" '. + {kind:"motion-pending", executeAfter:$ea}' <<<"$spec")")" \
       || fail "$E_GENERIC" "could not seal the pending motion on the gate-proof rail (need root + an enforce key) — nothing was changed"
